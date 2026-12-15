@@ -41,8 +41,8 @@ export class ControlLink {
   private ws: WebSocket | null = null;
   private readonly cb: LinkCallbacks;
   private readonly runtime: ControlLinkRuntime;
-  // Mirror the gateway's replay window across reconnects. A process restart
-  // reuses sequence numbers, so include the original timestamp as well.
+  // Keep the full replay window plus the pinned session and briefing events.
+  // A gateway restart reuses sequence numbers, so include timestamps too.
   private readonly recent = new Set<string>();
   private lastBeat = 0;
   private up = false;
@@ -108,7 +108,7 @@ export class ControlLink {
       const key = `${msg.event.seq}:${msg.event.ts}`;
       if (this.recent.has(key)) return;
       this.recent.add(key);
-      if (this.recent.size > 256) {
+      if (this.recent.size > 512) {
         const oldest = this.recent.values().next();
         if (!oldest.done) this.recent.delete(oldest.value);
       }
@@ -154,29 +154,36 @@ export class ControlLink {
     this.cb.onLink(up);
   }
 
-  send(obj: Record<string, unknown>): boolean {
-    if (this.ws?.readyState !== 1) return false;
+  get connected(): boolean {
+    return this.up && this.ws?.readyState === 1;
+  }
+
+  private send(deskID: string, obj: Record<string, unknown>): boolean {
+    if (!deskID || this.ws?.readyState !== 1) return false;
+    // Account for JSON escaping and UTF-8 before sending any operator frame.
+    const data = JSON.stringify({ ...obj, desk_id: deskID });
+    if (new TextEncoder().encode(data).length > 32 * 1024) return false;
     try {
-      this.ws.send(JSON.stringify(obj));
+      this.ws.send(data);
       return true;
     } catch {
       return false;
     }
   }
 
-  sendState(muted: boolean, hidden: boolean): boolean {
-    return this.send({ type: "state", muted, hidden });
+  sendState(deskID: string, muted: boolean, hidden: boolean): boolean {
+    return this.send(deskID, { type: "state", muted, hidden });
   }
 
-  sendText(text: string): boolean {
-    // Stay within the gateway's 32 KiB WebSocket frame limit even after
-    // JSON escaping and UTF-8 encoding.
-    const msg = { type: "text", text };
-    if (new TextEncoder().encode(JSON.stringify(msg)).length > 32 * 1024) return false;
-    return this.send(msg);
+  sendText(deskID: string, text: string): boolean {
+    return this.send(deskID, { type: "text", text });
   }
 
-  sendPark(): boolean {
-    return this.send({ type: "park" });
+  acknowledgeBriefing(deskID: string, id: string): boolean {
+    return !!id.trim() && this.send(deskID, { type: "briefing_ack", id });
+  }
+
+  sendPark(deskID: string): boolean {
+    return this.send(deskID, { type: "park" });
   }
 }

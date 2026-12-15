@@ -62,16 +62,14 @@ function EmptyBoard() {
   );
 }
 
-export function JobBoard({ jobs }: { jobs: Map<string, Job> }) {
+export function JobBoard({ jobs, attention }: { jobs: Map<string, Job>; attention: number }) {
   const [filter, setFilter] = useState<Filter>("All");
   const [query, setQuery] = useState("");
   const [searching, setSearching] = useState(false);
   const searchRef = useRef<HTMLInputElement>(null);
   const visible = useMemo(() => boardJobs(jobs, filter, query), [jobs, filter, query]);
-  const attention = Array.from(jobs.values()).filter((job) => jobStatus(job).filter === "Attention").length;
-
   return (
-    <section className="panel board" aria-labelledby="board-title">
+    <section id="jobs" className="panel board" aria-labelledby="board-title">
       <div className="panel-header">
         <h2 id="board-title"><Icon name="layers" />Job board <span className="count">{jobs.size}</span></h2>
         <button type="button" className="icon" aria-label="Search jobs" title="Search jobs"

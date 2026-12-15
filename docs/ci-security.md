@@ -287,12 +287,12 @@ and primary-source research are in [container-security.md](container-security.md
 
 `cmd/dummy-openai` is a standalone process implementing the subset of OpenAI-compatible contracts Thornhill consumes:
 
-- Realtime call creation and authenticated sideband WebSocket events;
+- GPT-Live WebRTC creation, authenticated sideband, delegated responses and close events,
 - deterministic response lifecycle/transcript/usage events;
 - speech and chat-completion HTTP response shapes;
 - health and graceful SIGTERM shutdown.
 
-It runs no model, performs no inference, and makes no external requests. The integration test builds it, starts it on an operating-system-selected loopback port with a cryptographically random bearer token and call/test values, exercises the actual Thornhill Realtime client, then verifies process termination.
+It runs no model, performs no inference, and makes no external requests. The integration test builds it, starts it on an operating-system-selected loopback port with a cryptographically random bearer token and call/test values, exercises the actual Thornhill Live client, then verifies process termination.
 
 It intentionally does not emulate WebRTC media/RTP or validate AI answer quality. Those remain live-canary concerns. The provider is kept behind a small separable package and command so it can become an independent conformance-provider project once more than Thornhill consumes it.
 

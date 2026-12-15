@@ -107,7 +107,7 @@ func TestFoldPromptQuarantinesAgentAuthoredOutput(t *testing.T) {
 	if strings.Contains(line, "\n") {
 		t.Fatalf("agent-authored text kept a newline and can forge a quoted line: %q", line)
 	}
-	if err := s.Fold(context.Background(), []string{line}); err != nil {
+	if err := s.fold(context.Background(), []string{line}); err != nil {
 		t.Fatal(err)
 	}
 	for _, want := range []string{
@@ -146,10 +146,13 @@ func mustPayload(t *testing.T, v any) json.RawMessage {
 	return b
 }
 
-func TestDebriefProfiles(t *testing.T) {
-	for _, model := range []string{"gpt-6-luna", "gpt-5.5", "compatible"} {
+func TestDebriefUsesReasoningModelAndSeparatesUntrustedData(t *testing.T) {
+	for _, model := range []string{"gpt-6.3-astra", "compatible-reasoning"} {
 		t.Run(model, func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodPost || r.URL.Path != "/v1/chat/completions" {
+					t.Errorf("unexpected summary endpoint %s %s", r.Method, r.URL.Path)
+				}
 				var req struct {
 					Model    string
 					Messages []struct{ Role, Content string }
@@ -160,15 +163,11 @@ func TestDebriefProfiles(t *testing.T) {
 					t.Errorf("bad request: %+v, %v", req, err)
 					return
 				}
-				if req.Messages[0].Role != "system" || req.Messages[0].Content != instructions ||
+				if req.Messages[0].Role != "developer" || req.Messages[0].Content != instructions ||
 					req.Messages[1].Role != "user" || (!strings.Contains(req.Messages[1].Content, "Agent text") || !strings.Contains(req.Messages[1].Content, "Previous digest")) {
 					t.Errorf("instruction separation lost: %+v", req.Messages)
 				}
-				if model == "gpt-6-luna" {
-					if req.Effort != "none" || req.Limit != 512 {
-						t.Errorf("wrong Luna profile: %+v", req)
-					}
-				} else if req.Effort != "" || req.Limit != 0 {
+				if req.Effort != "low" || req.Limit != 2048 {
 					t.Errorf("unexpected model parameters: %+v", req)
 				}
 				_, _ = io.WriteString(w, `{"choices":[{"finish_reason":"stop","message":{"content":" Ready "}}],"usage":{"prompt_tokens":222,"completion_tokens":17}}`)
@@ -176,7 +175,7 @@ func TestDebriefProfiles(t *testing.T) {
 			defer server.Close()
 			st := &summaryTestStore{saved: "Previous digest"}
 			s := New("dummy", server.URL, model, st, nil, slog.Default())
-			if err := s.Fold(context.Background(), []string{"Agent text"}); err != nil || st.saved != "Ready" || st.input != 222 || st.output != 17 {
+			if err := s.fold(context.Background(), []string{"Agent text"}); err != nil || st.saved != "Ready" || st.input != 222 || st.output != 17 {
 				t.Fatalf("fold = %+v, %v", st, err)
 			}
 		})
@@ -201,8 +200,8 @@ func TestRejectInvalidDebriefsBeforeSave(t *testing.T) {
 			}))
 			defer server.Close()
 			st := &summaryTestStore{saved: "previous"}
-			s := New("dummy", server.URL, "gpt-6-luna", st, nil, slog.Default())
-			err := s.Fold(context.Background(), []string{"result"})
+			s := New("dummy", server.URL, "gpt-6.3-astra", st, nil, slog.Default())
+			err := s.fold(context.Background(), []string{"result"})
 			if err == nil || strings.Contains(err.Error(), "sensitive") || st.saved != "previous" {
 				t.Fatalf("store = %+v, err = %v", st, err)
 			}

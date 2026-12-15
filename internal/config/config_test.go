@@ -62,14 +62,63 @@ func TestLoadAcceptsDeploymentDatabasePassword(t *testing.T) {
 	}
 }
 
-func TestLoadDerivesRealtimeEndpointFromProviderBase(t *testing.T) {
+func TestVoiceDeskDefaults(t *testing.T) {
+	t.Setenv("OPENAI_API_KEY", "test-key")
+	t.Setenv("DATABASE_URL", "postgres://localhost/thornhill")
+	for _, k := range []string{"OPENAI_BASE_URL", "OPENAI_LIVE_WS_URL", "OPENAI_REALTIME_WS_URL", "LIVE_MODEL", "LIVE_VOICE", "REASONING_MODEL", "TTS_MODEL"} {
+		t.Setenv(k, "")
+	}
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.LiveModel != "gpt-live-1.1" || cfg.Voice != "marin" || cfg.ReasoningModel != "gpt-6.3-astra" {
+		t.Fatalf("unexpected desk defaults %q %q %q", cfg.LiveModel, cfg.Voice, cfg.ReasoningModel)
+	}
+	if cfg.OpenAILiveWSURL != "wss://api.openai.com/v1/live/sessions" {
+		t.Fatalf("Live sideband base = %q", cfg.OpenAILiveWSURL)
+	}
+	if cfg.OpenAIRealtimeWSURL != "wss://api.openai.com/v1/realtime" || cfg.TTSModel != "gpt-realtime-2.1-mini" {
+		t.Fatalf("prebake defaults = %q %q", cfg.OpenAIRealtimeWSURL, cfg.TTSModel)
+	}
+}
+
+func TestLiveOverridesIndependentOfPrebakeAndHermes(t *testing.T) {
+	t.Setenv("OPENAI_API_KEY", "test-key")
+	t.Setenv("DATABASE_URL", "postgres://localhost/thornhill")
+	t.Setenv("OPENAI_BASE_URL", "https://provider.example.test/proxy")
+	t.Setenv("OPENAI_LIVE_WS_URL", "wss://live.example.test/sessions/")
+	t.Setenv("OPENAI_REALTIME_WS_URL", "")
+	t.Setenv("LIVE_MODEL", "local-live")
+	t.Setenv("LIVE_VOICE", "gleam")
+	t.Setenv("REASONING_MODEL", "local-reasoning")
+	t.Setenv("TTS_MODEL", "local-synthesis")
+	t.Setenv("HERMES_MODEL", "agent-model")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.LiveModel != "local-live" || cfg.Voice != "gleam" || cfg.ReasoningModel != "local-reasoning" ||
+		cfg.TTSModel != "local-synthesis" || cfg.HermesModel != "agent-model" {
+		t.Fatal("model overrides did not apply independently")
+	}
+	if cfg.OpenAILiveWSURL != "wss://live.example.test/sessions" || cfg.OpenAIRealtimeWSURL != "wss://provider.example.test/proxy/v1/realtime" {
+		t.Fatalf("unexpected WebSocket endpoints %q %q", cfg.OpenAILiveWSURL, cfg.OpenAIRealtimeWSURL)
+	}
+}
+
+func TestLoadDerivesWebSocketEndpointsFromProviderBase(t *testing.T) {
 	t.Setenv("OPENAI_API_KEY", "test-key")
 	t.Setenv("DATABASE_URL", "postgres://test:test@localhost/test")
 	t.Setenv("OPENAI_BASE_URL", "http://[::1]:49124/provider/")
+	t.Setenv("OPENAI_LIVE_WS_URL", "")
 	t.Setenv("OPENAI_REALTIME_WS_URL", "")
 	cfg, err := Load()
 	if err != nil {
 		t.Fatal(err)
+	}
+	if cfg.OpenAILiveWSURL != "ws://[::1]:49124/provider/v1/live/sessions" {
+		t.Fatalf("derived Live endpoint = %q", cfg.OpenAILiveWSURL)
 	}
 	if cfg.OpenAIRealtimeWSURL != "ws://[::1]:49124/provider/v1/realtime" {
 		t.Fatalf("derived Realtime endpoint = %q", cfg.OpenAIRealtimeWSURL)
@@ -81,11 +130,17 @@ func TestLoadRejectsUnsafeProviderEndpoints(t *testing.T) {
 		name   string
 		base   string
 		ws     string
+		live   string
 		hermes string
 		want   string
 	}{
 		{name: "plaintext remote HTTP", base: "http://models.example.test", ws: "wss://models.example.test/v1/realtime", want: "OPENAI_BASE_URL"},
 		{name: "plaintext remote WebSocket", base: "https://models.example.test", ws: "ws://models.example.test/v1/realtime", want: "OPENAI_REALTIME_WS_URL"},
+		{name: "plaintext remote Live", base: "https://models.example.test", live: "ws://models.example.test/v1/live/sessions", want: "OPENAI_LIVE_WS_URL"},
+		{name: "relative Live URL", base: "https://models.example.test", live: "/", want: "OPENAI_LIVE_WS_URL"},
+		{name: "Live userinfo", base: "https://models.example.test", live: "wss://user:pass@models.example.test/v1/live/sessions", want: "userinfo"},
+		{name: "Live query", base: "https://models.example.test", live: "wss://models.example.test/v1/live/sessions?foo=bar", want: "query"},
+		{name: "Live fragment", base: "https://models.example.test", live: "wss://models.example.test/v1/live/sessions#", want: "fragment"},
 		{name: "embedded credentials", base: "https://user:pass@models.example.test", ws: "wss://models.example.test/v1/realtime", want: "userinfo"},
 		{name: "HTTP fragment", base: "https://models.example.test/#leak", ws: "wss://models.example.test/v1/realtime", want: "fragment"},
 		{name: "HTTP query", base: "https://models.example.test?tenant=x", ws: "wss://models.example.test/v1/realtime", want: "query"},
@@ -97,6 +152,7 @@ func TestLoadRejectsUnsafeProviderEndpoints(t *testing.T) {
 			t.Setenv("OPENAI_API_KEY", "test-key")
 			t.Setenv("DATABASE_URL", "postgres://test:test@localhost/test")
 			t.Setenv("OPENAI_BASE_URL", tc.base)
+			t.Setenv("OPENAI_LIVE_WS_URL", tc.live)
 			t.Setenv("OPENAI_REALTIME_WS_URL", tc.ws)
 			t.Setenv("HERMES_BASE_URL", tc.hermes)
 			_, err := Load()

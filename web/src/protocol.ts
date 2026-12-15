@@ -29,6 +29,8 @@ export const EVENT_KINDS = [
   "job.renamed",
   "transcript.user",
   "transcript.assistant",
+  "briefing.pending",
+  "briefing.acknowledged",
   "session.state",
   "hermes.hook",
   "error.voice",
@@ -55,6 +57,8 @@ export const HANDLED_EVENT_KINDS = [
   "job.renamed",
   "transcript.user",
   "transcript.assistant",
+  "briefing.pending",
+  "briefing.acknowledged",
   "session.state",
   "error.voice",
 ] as const;
@@ -68,6 +72,17 @@ export const INTENTIONALLY_IGNORED_EVENT_KINDS = [
   "usage",
 ] as const;
 type IgnoredEventKind = (typeof INTENTIONALLY_IGNORED_EVENT_KINDS)[number];
+
+export interface Briefing {
+  id: string;
+  lines: string[];
+}
+
+export interface DeskState {
+  state: SessionState;
+  reason: string;
+  desk_id: string;
+}
 
 export interface Approval {
   id: string;
@@ -122,7 +137,9 @@ export type BusEvent =
   | JobSnapshotEvent
   | (EventBase<"job.renamed", { to: string }> & { job_id: string })
   | TranscriptEvent
-  | EventBase<"session.state", { state: SessionState; reason: string }>
+  | EventBase<"briefing.pending", Briefing>
+  | EventBase<"briefing.acknowledged", { id: string }>
+  | EventBase<"session.state", DeskState>
   | EventBase<"error.voice", { message: string; play?: string }>
   | IgnoredEvent;
 
@@ -157,12 +174,18 @@ export function parseJobSnapshot(event: unknown): Job | null {
   return parsed && jobSnapshotKinds.has(parsed.kind) ? sanitizeJob(parsed.payload, parsed.job_id) : null;
 }
 
-export function parseSessionPayload(value: unknown): { state: SessionState; reason: string } | null {
+export function parseSessionPayload(value: unknown): DeskState | null {
   if (!isRecord(value) || typeof value.state !== "string" || !SESSION_STATES.includes(value.state as SessionState)) {
     return null;
   }
-  if (!optionalString(value, "reason")) return null;
-  return { state: value.state as SessionState, reason: typeof value.reason === "string" ? value.reason : "" };
+  if (!optionalString(value, "reason") || !optionalString(value, "desk_id")) return null;
+  const deskID = typeof value.desk_id === "string" ? value.desk_id : "";
+  if (value.state !== "PARKED" && !deskID.trim()) return null;
+  return {
+    state: value.state as SessionState,
+    reason: typeof value.reason === "string" ? value.reason : "",
+    desk_id: deskID,
+  };
 }
 
 export function upsertJobHistory(current: Map<string, Job>, job: Job, maxTerminal = 50): Map<string, Job> {
@@ -215,6 +238,16 @@ function parseBusEvent(value: unknown): BusEvent | null {
   if (value.kind === "transcript.user" || value.kind === "transcript.assistant") {
     if (!isRecord(value.payload) || typeof value.payload.text !== "string") return null;
     return { ...base, kind: value.kind, ...(jobID ? { job_id: jobID } : {}), payload: { text: value.payload.text } };
+  }
+  if (value.kind === "briefing.pending" || value.kind === "briefing.acknowledged") {
+    if (!isRecord(value.payload)) return null;
+    const { id, lines } = value.payload;
+    if (typeof id !== "string" || !id.trim()) return null;
+    if (value.kind === "briefing.acknowledged") return { ...base, kind: value.kind, payload: { id } };
+    if (!Array.isArray(lines) || !lines.length || !lines.every((line) => typeof line === "string" && line.trim())) {
+      return null;
+    }
+    return { ...base, kind: value.kind, payload: { id, lines: [...lines] } };
   }
   if (value.kind === "session.state") {
     const payload = parseSessionPayload(value.payload);

@@ -76,6 +76,12 @@ export async function getPushStatus(signal?: AbortSignal): Promise<PushStatus> {
   if (!supported()) return "unavailable";
   const worker = await registration();
   const config = await loadConfig(signal);
+  // Some WebKit hosts stall when querying PushManager before permission
+  // has been granted. A usable push subscription requires that permission.
+  if (Notification.permission !== "granted") {
+    if (!config.enabled) return "disabled";
+    return Notification.permission === "denied" ? "denied" : "prompt";
+  }
   const existing = await worker.pushManager.getSubscription();
   if (existing) {
     // Refresh the durable server record without prompting when delivery is
@@ -85,7 +91,6 @@ export async function getPushStatus(signal?: AbortSignal): Promise<PushStatus> {
     return "subscribed";
   }
   if (!config.enabled) return "disabled";
-  if (Notification.permission === "denied") return "denied";
   return "prompt";
 }
 

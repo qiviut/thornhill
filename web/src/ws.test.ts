@@ -142,13 +142,51 @@ describe("ControlLink", () => {
     const link = new ControlLink({ onEvent: () => {}, onLink: () => {} }, runtime);
     link.start();
     const socket = runtime.sockets[0];
-    expect(link.sendText("before open")).toBe(false);
+    expect(link.sendText("d1", "before open")).toBe(false);
     socket.open();
-    expect(link.sendText("é".repeat(16384))).toBe(false);
-    expect(link.sendText("draft")).toBe(true);
-    expect(socket.sent).toEqual([JSON.stringify({ type: "text", text: "draft" })]);
+    expect(link.sendText("d1", "é".repeat(16384))).toBe(false);
+    expect(link.sendText("d1", "draft")).toBe(true);
+    expect(socket.sent).toEqual([JSON.stringify({ type: "text", text: "draft", desk_id: "d1" })]);
     socket.send = () => { throw new Error("closed"); };
-    expect(link.sendText("draft")).toBe(false);
+    expect(link.sendText("d1", "draft")).toBe(false);
+    link.stop();
+  });
+
+  it("binds automatic microphone updates and manual park to the intended desk", () => {
+    const runtime = new FakeRuntime();
+    const link = new ControlLink({ onEvent: () => {}, onLink: () => {} }, runtime);
+    link.start();
+    const socket = runtime.sockets[0];
+    socket.open();
+    expect(link.sendState("", true, false)).toBe(false);
+    expect(link.sendPark("")).toBe(false);
+    expect(link.sendState("d1", true, false)).toBe(true);
+    expect(link.sendPark("d2")).toBe(true);
+    expect(socket.sent).toEqual([
+      JSON.stringify({ type: "state", muted: true, hidden: false, desk_id: "d1" }),
+      JSON.stringify({ type: "park", desk_id: "d2" }),
+    ]);
+    link.stop();
+  });
+
+  it("deduplicates a full replay including pinned session and briefing events", () => {
+    const runtime = new FakeRuntime();
+    const seen: number[] = [];
+    const link = new ControlLink({ onEvent: (e) => seen.push(e.seq), onLink: () => {} }, runtime);
+    const replay = (socket: FakeSocket) => {
+      socket.open();
+      const event = (seq: number, kind: string, payload: unknown) =>
+        socket.message(JSON.stringify({ type: "event", event: { seq, ts: "now", kind, payload } }));
+      event(1, "session.state", { state: "LIVE", desk_id: "d1" });
+      event(2, "briefing.pending", { id: "b1", lines: ["Review the report"] });
+      for (let seq = 3; seq <= 258; seq++) event(seq, "transcript.user", { text: "hello" });
+    };
+    link.start();
+    replay(runtime.sockets[0]);
+    runtime.sockets[0].close();
+    runtime.advance(1000);
+    replay(runtime.sockets[1]);
+    expect(seen).toHaveLength(258);
     link.stop();
   });
 
@@ -174,5 +212,31 @@ describe("ControlLink", () => {
 
     expect(errors).toHaveLength(1);
     expect(events).toEqual(["job.done"]);
+  });
+
+  it("sends a read receipt only on request, never on a pending event or replay", () => {
+    const runtime = new FakeRuntime();
+    const link = new ControlLink({ onEvent: () => {}, onLink: () => {} }, runtime);
+    link.start();
+    expect(link.connected).toBe(false);
+    expect(link.acknowledgeBriefing("d1", "b1")).toBe(false);
+    const socket = runtime.sockets[0];
+    socket.open();
+    expect(link.connected).toBe(true);
+    const frame = JSON.stringify({ type: "event", event: {
+      kind: "briefing.pending", seq: 2, ts: "now", payload: { id: "b1", lines: ["Check reports"] },
+    } });
+    socket.message(frame);
+    expect(link.acknowledgeBriefing("d1", " ")).toBe(false);
+    expect(link.acknowledgeBriefing("d1", "é".repeat(16384))).toBe(false);
+    expect(socket.sent).toEqual([]);
+    expect(link.acknowledgeBriefing("d1", "b1")).toBe(true);
+    expect(socket.sent).toEqual([JSON.stringify({ type: "briefing_ack", id: "b1", desk_id: "d1" })]);
+    socket.close();
+    runtime.advance(1000);
+    runtime.sockets[1].open();
+    runtime.sockets[1].message(frame);
+    expect(runtime.sockets[1].sent).toEqual([]);
+    link.stop();
   });
 });

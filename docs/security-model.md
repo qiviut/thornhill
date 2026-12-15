@@ -74,9 +74,9 @@ drift. An Origin policy in this table is browser protection, never user identity
 | `GET /api/push/config` | Operator browser | Tailnet perimeter | Push enablement and public VAPID key | Read-only |
 | `POST /api/push/subscriptions` | Operator browser | Tailnet plus exact same browser origin | Push endpoint and capability keys | Create or replace a notification capability |
 | `DELETE /api/push/subscriptions` | Operator browser | Tailnet plus exact same browser origin | Push endpoint capability | Revoke a notification capability |
-| `POST /offer` | Operator browser or deliberate non-browser client | Tailnet plus browser Origin policy; no-Origin clients accepted | SDP and current spend admission state | Create a billable provider call and replace the active desk |
-| `GET /ws` | Operator browser or deliberate non-browser client | Tailnet plus browser Origin policy; no-Origin clients accepted | Recent events, transcripts, jobs, and client state | Inject operator intent and control the active desk |
-| `GET /events` | Tailnet-admitted observer | Tailnet perimeter | Recent and live events, including transcripts and job state | Read-only observation |
+| `POST /offer` | Operator browser or deliberate non-browser client | Tailnet plus browser Origin policy; no-Origin clients accepted | SDP, desk ID, and current spend admission state | Create a billable provider call and replace the active desk |
+| `GET /ws` | Operator browser or deliberate non-browser client | Tailnet plus browser Origin policy; no-Origin clients accepted | Recent events, transcripts, jobs, briefings, desk ID, and client state | Inject operator intent, acknowledge briefings, and control the active desk |
+| `GET /events` | Tailnet-admitted observer | Tailnet perimeter | Recent and live events, including transcripts, job state, desk ID, and briefings | Read-only observation |
 | `POST /hooks/hermes` | Server-side hook or cron producer | Tailnet plus cross-origin browser rejection; no-Origin clients accepted | Size-bounded producer JSON | Append non-authoritative hook telemetry |
 | `GET /audio/prebaked/` | Operator browser | Tailnet perimeter | Prebaked public application audio | Read-only |
 | `GET /` | Operator browser | Tailnet perimeter | Static application shell and assets | Read-only |
@@ -117,8 +117,8 @@ carrying unused intake surface.
 
 These are three different guarantees:
 
-1. **Model-mediated intent:** the Realtime model interprets the operator's spoken
-   or typed words. The UI shows the pending command and pattern scope, and the
+1. **Model-mediated intent:** GPT-Live delegates requests to the configured Responses
+   model, which interprets spoken or typed words. The UI shows the pending command and pattern scope, and the
    Desk prompt requires explicit words. This is not cryptographic proof of human
    consent.
 2. **Enforced authority execution:** canonical decision enums, a one-use nonce,
@@ -148,21 +148,37 @@ broker records it.
   trust or pattern semantics. Cryptographic attestation is useful only with
   independent key custody.
 
+### Voice and briefing boundaries
+
+The gateway creates a GPT-Live session with recording storage disabled. Both
+WebRTC data channel allowlists are empty. Browser audio travels over WebRTC.
+The authenticated sideband handles control and tool events. It receives
+reflected microphone and speaker audio, which Thornhill discards before
+publication or storage. Transcripts are assembled independently per speaker.
+The application sends job context and tool results to the provider.
+
+The local desk ID in the offer response and session events identifies the
+current voice session. It prevents commands from an old tab from controlling
+its replacement. It is visible to observers and grants no authentication.
+The tailnet remains the access boundary.
+
+Live transcript deltas and generated audio cannot prove playback. An operator
+marks a displayed briefing as read via the control socket. Only the matching
+active batch and database claim can update the historical `spoken_at` column.
+This is a read receipt and cannot resolve an approval. Briefing events use
+the in-memory replay buffer. Their IDs are excluded from the durable event log.
+
 ### Spend and provider accounting
 
-- **Enforced:** `DAILY_BUDGET_USD` compares the current UTC day's `est_usd` ledger
-  total before admitting a new Realtime call.
-- **Not provided:** this is not currently an effective spend cap. Application-
-  produced Realtime and summary usage rows record `est_usd = 0`; modality,
-  caching, and transcription costs are not fully accounted. A configured positive
-  budget therefore does not trip from normal recorded usage.
-- **Not provided:** even accurate post-response accounting alone would not be a
-  strict reservation or concurrency-safe provider budget. Hard spend containment
-  also needs call reservation/duration/concurrency controls or an upstream account
-  budget.
-
-Do not describe or operate `DAILY_BUDGET_USD` as a working cost ceiling until both
-accounting and the desired cap semantics are implemented and tested.
+- The admission check compares `DAILY_BUDGET_USD` with the UTC day's ledger
+  total before opening a Live session. It admits the call if the query fails.
+- The ledger estimates active duration at USD 0.05 per minute, including
+  the 15 seconds billed at initialization in the running total. Lost
+  final usage can leave gaps. Responses and summary tokens are recorded at
+  zero estimated cost. Clip generation, provider discounts, and credit grants
+  are outside this calculation.
+- The check does not reserve funds or stop a running call. Monitor provider
+  billing separately and review any paid auto-recharge settings.
 
 ### Dependency and delivery posture
 
@@ -197,7 +213,7 @@ contains the following data classes:
 | Retained events | Transcripts, job outcomes, questions, authority requests and decisions with redacted evidence | Retained indefinitely as the decision and learning corpus |
 | Mechanical events | Progress/running ticks, usage events, session state, hook mirrors, voice errors | Pruned after `EVENT_RETENTION`, 30 days by default |
 | Summaries | Rolling and debrief model-generated summaries | Scope rows overwritten in place; no age deletion |
-| Attention events | Pending/delivered speech and push notification content | Retained indefinitely; no age deletion |
+| Attention events | Unread notices, read receipts and push notification content | Retained indefinitely; no age deletion |
 | Push subscriptions | Push endpoint plus `p256dh` and `auth` capability material | Deleted on explicit unsubscribe; invalid capabilities may be disabled but retained |
 | Push deliveries | Notification body, attempts, delivery/failure state | Deleted when its subscription is deleted; otherwise no age deletion |
 | Usage ledger | Source, input/output token totals, estimated cost | Retained indefinitely; no age deletion |

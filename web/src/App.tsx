@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { ControlLink, type BusEvent } from "./ws";
 import { disposePrebaked, earcons, playPrebaked, prefetchPrebaked, unlockAudio } from "./earcons";
 import {
+  type Briefing,
   type Job,
   parseJobSnapshot,
   type SessionState,
@@ -14,21 +15,33 @@ import {
   subscribePush,
   unsubscribePush,
 } from "./push";
-import { waitForIce, waitForRemoteAudioDrain } from "./voice-call";
+import { negotiateVoice, waitForRemoteAudioDrain } from "./voice-call";
 import { Icon, Wordmark } from "./Icon";
+import { BriefingCard } from "./BriefingCard";
+import { jobStatus } from "./board";
 import { JobBoard } from "./JobBoard";
 import { Transcript, type TranscriptLine } from "./Transcript";
 import { Diagnostics } from "./Diagnostics";
 
 const PREBAKE_KEYS = ["voice_lost", "voice_down", "backend_error", "resume_ok", "approval_needed", "budget_tripped"];
 
+interface LocalCall {
+  controller: AbortController;
+  previousDesk: string;
+  id: string;
+  ready: boolean;
+}
+
 export default function App() {
   const [session, setSession] = useState<SessionState>("PARKED");
+  const [deskID, setDeskID] = useState("");
   const [parkReason, setParkReason] = useState("");
   const [linkUp, setLinkUp] = useState(false);
   const [muted, setMuted] = useState(false);
-  const [connecting, setConnecting] = useState(false);
-  const connectingRef = useRef(false);
+  const [voice, setVoice] = useState<"idle" | "connecting" | "local">("idle");
+  const [interrupted, setInterrupted] = useState(false);
+  const [audioBlocked, setAudioBlocked] = useState(false);
+  const [briefing, setBriefing] = useState<Briefing | null>(null);
   const [jobs, setJobs] = useState<Map<string, Job>>(new Map());
   const [ticker, setTicker] = useState<TranscriptLine[]>([]);
   const [notice, setNotice] = useState("");
@@ -38,18 +51,20 @@ export default function App() {
   const pcRef = useRef<RTCPeerConnection | null>(null);
   const micRef = useRef<MediaStream | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
-  const connectAbortRef = useRef<AbortController | null>(null);
+  const localCall = useRef<LocalCall | null>(null);
+  const currentDesk = useRef("");
   const drainAbortRef = useRef<AbortController | null>(null);
   const rolloverTimerRef = useRef<number | null>(null);
   const callGenerationRef = useRef(0);
   const linkRef = useRef<ControlLink | null>(null);
   const mutedRef = useRef(false);
   const sessionRef = useRef<SessionState>("PARKED");
-  sessionRef.current = session;
-  mutedRef.current = muted;
 
   const pushState = useCallback(() => {
-    linkRef.current?.sendState(mutedRef.current, document.hidden);
+    const call = localCall.current;
+    if (call?.ready && call.id === currentDesk.current) {
+      linkRef.current?.sendState(call.id, mutedRef.current, document.hidden);
+    }
   }, []);
 
   const cancelParkWork = useCallback(() => {
@@ -64,30 +79,80 @@ export default function App() {
   const teardownCall = useCallback(() => {
     cancelParkWork();
     callGenerationRef.current += 1;
-    connectAbortRef.current?.abort();
-    connectAbortRef.current = null;
-    connectingRef.current = false;
-    setConnecting(false);
+    localCall.current?.controller.abort();
+    localCall.current = null;
+    setVoice("idle");
+    setInterrupted(false);
+    setAudioBlocked(false);
     pcRef.current?.close();
     pcRef.current = null;
     micRef.current?.getTracks().forEach((track) => {
       track.stop();
     });
     micRef.current = null;
-    if (audioRef.current) audioRef.current.srcObject = null;
+    if (audioRef.current) {
+      audioRef.current.pause();
+      audioRef.current.srcObject = null;
+    }
   }, [cancelParkWork]);
 
+  const stopLocal = useCallback((message: string) => {
+    teardownCall();
+    setNotice(message);
+  }, [teardownCall]);
+
+  // The SDP answer and the gateway's LIVE event can arrive in either order.
+  // Only enable this microphone when both identify the same desk. A handoff
+  // closes the old peer without parking the replacement on the other device.
+  const syncVoice = useCallback(() => {
+    const call = localCall.current;
+    if (!call?.id) return;
+    if (call.id !== currentDesk.current) {
+      if (call.ready || call.previousDesk !== currentDesk.current) teardownCall();
+      return;
+    }
+    if (call.ready || sessionRef.current === "PARKING" || sessionRef.current === "PARKED") return;
+    call.ready = true;
+    micRef.current?.getAudioTracks().forEach((track) => {
+      track.enabled = !mutedRef.current;
+    });
+    setVoice("local");
+    pushState();
+  }, [pushState, teardownCall]);
+
+  const playVoice = useCallback(async () => {
+    const audio = audioRef.current;
+    const stream = audio?.srcObject;
+    if (!audio || !stream) return;
+    try {
+      await audio.play();
+      if (audio.srcObject === stream) setAudioBlocked(false);
+    } catch {
+      // Mobile autoplay policy can require a second, explicit gesture.
+      if (audio.srcObject === stream && audio.paused) setAudioBlocked(true);
+    }
+  }, []);
+
   const connect = useCallback(async () => {
-    if (pcRef.current || connectingRef.current) return;
+    if (localCall.current || sessionRef.current === "PARKING" || !linkRef.current?.connected) return;
     cancelParkWork();
     const generation = callGenerationRef.current + 1;
     callGenerationRef.current = generation;
     const controller = new AbortController();
-    connectAbortRef.current = controller;
+    const call: LocalCall = { controller, previousDesk: currentDesk.current, id: "", ready: false };
+    localCall.current = call;
     const ownsCall = () => callGenerationRef.current === generation && !controller.signal.aborted;
-    connectingRef.current = true;
-    setConnecting(true);
+    setVoice("connecting");
     setNotice("");
+    setParkReason("");
+    // Permission prompts can remain unanswered, and a valid SDP answer alone
+    // does not mean the gateway's desk is ready to accept input.
+    const timeout = window.setTimeout(() => {
+      if (ownsCall() && !call.ready) {
+        stopLocal("Voice setup timed out. Check microphone access and resume to try again.");
+      }
+    }, 45_000);
+    controller.signal.addEventListener("abort", () => window.clearTimeout(timeout), { once: true });
     try {
       if (!window.isSecureContext || !navigator.mediaDevices?.getUserMedia) {
         throw new Error("Open Thornhill over HTTPS or localhost in a browser with microphone support.");
@@ -102,65 +167,40 @@ export default function App() {
         return;
       }
       micRef.current = mic;
+      if (!linkRef.current?.connected) throw new Error("Wait for the control link to reconnect, then resume voice.");
       const pc = new RTCPeerConnection();
       pcRef.current = pc;
-      for (const track of mic.getTracks()) {
-        track.enabled = !mutedRef.current;
+      for (const track of mic.getAudioTracks()) {
+        track.enabled = false;
+        track.onended = () => {
+          if (ownsCall()) stopLocal("Microphone disconnected. Check your input device, then resume voice.");
+        };
         pc.addTrack(track, mic);
       }
       pc.ontrack = (ev) => {
-        if (ownsCall() && pcRef.current === pc && audioRef.current) audioRef.current.srcObject = ev.streams[0];
+        if (!ownsCall() || ev.track.kind !== "audio" || !audioRef.current) return;
+        audioRef.current.srcObject = ev.streams[0] ?? new MediaStream([ev.track]);
+        void playVoice();
       };
       pc.onconnectionstatechange = () => {
         if (!ownsCall() || pcRef.current !== pc) return;
-        console.debug("rtc state", pc.connectionState);
-        if (pc.connectionState === "failed") {
+        setInterrupted(pc.connectionState === "disconnected");
+        if (pc.connectionState === "failed" || pc.connectionState === "closed") {
           earcons.linkLost();
-          setNotice("Voice connection lost. Resume to reconnect.");
-          sessionRef.current = "PARKED";
-          setSession("PARKED");
-          teardownCall();
+          stopLocal("Voice connection lost. Resume to reconnect.");
         }
       };
-
-      const offer = await pc.createOffer();
+      call.id = await negotiateVoice(pc, controller.signal);
       if (!ownsCall()) return;
-      await pc.setLocalDescription(offer);
-      if (!ownsCall()) return;
-      await waitForIce(pc, 1500, controller.signal);
-      if (!ownsCall()) return;
-
-      const resp = await fetch("/offer", {
-        method: "POST",
-        headers: { "Content-Type": "application/sdp" },
-        body: pc.localDescription?.sdp ?? offer.sdp ?? "",
-        signal: AbortSignal.any([controller.signal, AbortSignal.timeout(15_000)]),
-      });
-      if (!resp.ok) {
-        throw new Error(`offer relay: http ${resp.status}`);
-      }
-      const answer = await resp.text();
-      if (!ownsCall()) return;
-      await pc.setRemoteDescription({ type: "answer", sdp: answer });
-      if (!ownsCall() || pcRef.current !== pc) return;
-      pushState();
-      console.debug("call up");
+      syncVoice();
     } catch (err) {
-      if (callGenerationRef.current !== generation) return;
-      console.warn("connect failed", err);
-      setNotice(err instanceof DOMException && err.name === "NotAllowedError"
+      if (!ownsCall()) return;
+      stopLocal(err instanceof DOMException && err.name === "NotAllowedError"
         ? "Microphone blocked. Allow microphone access in browser settings, then resume voice."
-        : err instanceof Error ? err.message : "Could not start voice. Check your connection and try again.");
-      teardownCall();
+        : err instanceof Error && err.name === "Error" ? err.message : "Could not start voice. Check your microphone and connection, then try again.");
       void playPrebaked("voice_down");
-    } finally {
-      if (callGenerationRef.current === generation) {
-        connectAbortRef.current = null;
-        connectingRef.current = false;
-        setConnecting(false);
-      }
     }
-  }, [cancelParkWork, pushState, teardownCall]);
+  }, [cancelParkWork, playVoice, stopLocal, syncVoice]);
 
   const finishPark = useCallback(async (reason: string) => {
     cancelParkWork();
@@ -202,8 +242,21 @@ export default function App() {
     (e: BusEvent) => {
       switch (e.kind) {
         case "session.state": {
-          const { state: st, reason } = e.payload;
+          const { state: st, reason, desk_id: id } = e.payload;
+          if (currentDesk.current !== id) setBriefing(null);
+          currentDesk.current = id;
+          setDeskID(id);
+          sessionRef.current = st;
+          syncVoice();
+          if (st === "PARKING" || st === "PARKED") {
+            // Stop the mic immediately, even when the intermediate PARKING
+            // event was missed during a control-link outage.
+            micRef.current?.getAudioTracks().forEach((track) => {
+              track.enabled = false;
+            });
+          }
           if (st === "PARKED") {
+            setBriefing(null);
             // The server has stopped producing audio, but RTP already in flight
             // can still be audible in the browser. Keep the visible drain state
             // and peer connection until the receiver reports a quiet window.
@@ -214,18 +267,16 @@ export default function App() {
             break;
           }
           cancelParkWork();
-          sessionRef.current = st;
           setSession(st);
           setParkReason(reason);
-          if (st === "PARKING") {
-            // Server-originated park requests (including the voice tool) must
-            // stop new input just like the Park button while remote audio drains.
-            micRef.current?.getAudioTracks().forEach((track) => {
-              track.enabled = false;
-            });
-          }
           break;
         }
+        case "briefing.pending":
+          setBriefing(e.payload);
+          break;
+        case "briefing.acknowledged":
+          setBriefing((current) => current?.id === e.payload.id ? null : current);
+          break;
         case "transcript.user":
           setTicker((t) => clip(t, { who: "you", text: e.payload.text, ts: e.ts }));
           break;
@@ -286,7 +337,7 @@ export default function App() {
           assertNever(e);
       }
     },
-    [cancelParkWork, finishPark],
+    [cancelParkWork, finishPark, syncVoice],
   );
 
   useEffect(() => {
@@ -296,7 +347,7 @@ export default function App() {
         setLinkUp(up);
         if (up) {
           earcons.linkOk();
-          if (pcRef.current) pushState();
+          pushState();
         } else earcons.linkLost();
       },
       onProtocolError: setNotice,
@@ -341,7 +392,9 @@ export default function App() {
   }, [pushBusy, pushStatus]);
 
   const toggleMute = useCallback(() => {
+    if (!localCall.current?.ready) return;
     if (sessionRef.current === "PARKING" || sessionRef.current === "PARKED") return;
+    if (mutedRef.current && !linkRef.current?.connected) return;
     const next = !mutedRef.current;
     micRef.current?.getAudioTracks().forEach((track) => {
       track.enabled = !next;
@@ -352,8 +405,10 @@ export default function App() {
   }, [pushState]);
 
   const park = useCallback(() => {
-    if (!linkRef.current?.sendPark()) {
-      setNotice("Control link is down; voice session was not parked.");
+    if (currentDesk.current !== deskID) return;
+    if (sessionRef.current !== "LIVE" && sessionRef.current !== "QUIET") return;
+    if (!linkRef.current?.sendPark(deskID)) {
+      setNotice("Control link is down. The desk could not confirm parking.");
       return;
     }
     // Stop sending new microphone audio while keeping the peer connection and
@@ -364,22 +419,26 @@ export default function App() {
     sessionRef.current = "PARKING";
     setSession("PARKING");
     setParkReason("finishing current audio");
-  }, []);
+  }, [deskID]);
 
   const sendText = useCallback((message: string) => {
+    if (currentDesk.current !== deskID) return false;
     if (sessionRef.current !== "LIVE" && sessionRef.current !== "QUIET") return false;
-    if (!linkRef.current?.sendText(message)) {
+    if (!linkRef.current?.sendText(deskID, message)) {
       setNotice("Message not sent. Check the connection or shorten your message and try again.");
       return false;
     }
     setTicker((t) => clip(t, { who: "you", text: message, ts: new Date().toISOString() }));
     return true;
-  }, []);
+  }, [deskID]);
 
-  const active = session === "LIVE" || session === "QUIET";
+  const connecting = voice === "connecting";
+  const active = !connecting && (session === "LIVE" || session === "QUIET");
+  const elsewhere = active && voice === "idle";
+  const attention = Array.from(jobs.values()).filter((job) => jobStatus(job).filter === "Attention").length;
   const title = connecting ? "Connecting…" : session === "PARKED" ? "Session parked" :
-    session === "PARKING" ? "Finishing audio…" : muted ? "Mic muted" :
-    session === "QUIET" ? "Standing by" : "Session live";
+    session === "PARKING" ? "Finishing audio…" : elsewhere ? "Live elsewhere" : muted ? "Mic muted" :
+    interrupted ? "Voice interrupted" : session === "QUIET" ? "Standing by" : "Session live";
   const alertsLabel = pushBusy ? "Alerts…" : pushStatusLabel(pushStatus);
 
   return (
@@ -401,23 +460,40 @@ export default function App() {
       </header>
 
       <main>
-        <section className={`voice ${active && !muted ? "listening" : ""}`} aria-labelledby="voice-title">
+        <section id="voice" className={`voice ${voice === "local" && active && !muted && !interrupted ? "listening" : ""}`} aria-labelledby="voice-title">
           <div className="eyebrow"><Icon name="wave" size={22} />Voice desk</div>
           <h1 id="voice-title" aria-live="polite">{title}</h1>
           <div className="controls">
-            {session === "PARKED" ? (
-              <button type="button" className="primary" onClick={() => void connect()} disabled={connecting || !linkUp}
+            {connecting ? (
+              <button type="button" className="park" onClick={() => stopLocal("")}>
+                <Icon name="close" />Cancel
+              </button>
+            ) : session === "PARKED" ? (
+              <button type="button" className="primary" onClick={() => void connect()} disabled={!linkUp}
                 title={!linkUp ? "Waiting for the control link" : undefined}>
-                <Icon name={muted ? "mute" : "mic"} />{connecting ? "Connecting…" : muted ? "Resume muted" : "Resume voice"}
+                <Icon name={muted ? "mute" : "mic"} />{muted ? "Resume muted" : "Resume voice"}
               </button>
             ) : (
               <>
-                <button type="button" className="primary" onClick={toggleMute} disabled={!active} aria-pressed={muted}>
-                  <Icon name={muted ? "mic" : "mute"} />{muted ? "Unmute" : "Mute"}
-                </button>
-                <button type="button" className="park" onClick={park} disabled={!active || !linkUp}>
-                  <Icon name="pause" />{active ? "Park" : "Parking…"}
-                </button>
+                {elsewhere ? (
+                  <button type="button" className="primary" onClick={() => void connect()} disabled={!linkUp}>
+                    <Icon name={muted ? "mute" : "mic"} />Move voice here
+                  </button>
+                ) : (
+                  <button type="button" className="primary" onClick={toggleMute} disabled={!active || (muted && !linkUp)} aria-pressed={muted}>
+                    <Icon name={muted ? "mic" : "mute"} />{muted ? "Unmute" : "Mute"}
+                  </button>
+                )}
+                {linkUp || voice === "idle" ? (
+                  <button type="button" className="park" onClick={park} disabled={!active || !linkUp}>
+                    <Icon name="pause" />{active ? "Park" : "Parking…"}
+                  </button>
+                ) : (
+                  <button type="button" className="park"
+                    onClick={() => stopLocal("Voice stopped on this device. The desk could not confirm parking.")}>
+                    <Icon name="close" />Stop here
+                  </button>
+                )}
               </>
             )}
           </div>
@@ -426,14 +502,32 @@ export default function App() {
           <span className="disclosure">AI-generated voice</span>
         </section>
 
+        <nav className="shortcuts" aria-label="Desk sections">
+          <a href="#voice"><Icon name={muted ? "mute" : "mic"} size={17} />Voice</a>
+          <a href="#transcript"><Icon name="chat" size={17} />Transcript</a>
+          <a href="#jobs" aria-label={attention > 0 ? `Jobs, ${attention} need attention` : undefined}>
+            <Icon name="layers" size={17} />Jobs
+            {attention > 0 && <span className="count">{attention}</span>}
+          </a>
+        </nav>
+        {!linkUp && active && !elsewhere && (
+          <div className="notice" role="status">Control link lost. You can mute or stop voice on this device while it reconnects.</div>
+        )}
+        {audioBlocked && <div className="notice" role="alert">
+          <span>Voice playback paused. Check browser sound permissions.</span>
+          <button type="button" className="secondary" onClick={() => void playVoice()}>Enable audio</button>
+        </div>}
         {notice && <div className="notice" role="alert">
           <span>{notice}</span>
           <button type="button" className="icon" aria-label="Dismiss notice" onClick={() => setNotice("")}><Icon name="close" /></button>
         </div>}
 
+        {briefing && <BriefingCard key={briefing.id} briefing={briefing} enabled={active && linkUp}
+          onRead={(id) => linkRef.current?.acknowledgeBriefing(deskID, id) ?? false} />}
+
         <div className="workspace">
           <Transcript lines={ticker} online={linkUp} active={active} onSend={sendText} />
-          <JobBoard jobs={jobs} />
+          <JobBoard jobs={jobs} attention={attention} />
         </div>
       </main>
 
@@ -445,7 +539,10 @@ export default function App() {
       </footer>
 
       {/* biome-ignore lint/a11y/useMediaCaption: live WebRTC speech has no static caption track. */}
-      <audio ref={audioRef} autoPlay />
+      <audio ref={audioRef} autoPlay playsInline onPlaying={() => setAudioBlocked(false)}
+        onPause={(event) => {
+          if (event.currentTarget.srcObject && event.currentTarget.paused) setAudioBlocked(true);
+        }} />
     </div>
   );
 }

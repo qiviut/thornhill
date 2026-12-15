@@ -107,7 +107,7 @@ func main() {
 
 	disp := dispatch.New(st, bus, queue, runner, log.With("comp", "dispatch"))
 
-	summ := summarize.New(cfg.OpenAIKey, cfg.OpenAIBaseURL, cfg.SummaryModel, st, bus, log.With("comp", "summarize"))
+	summ := summarize.New(cfg.OpenAIKey, cfg.OpenAIBaseURL, cfg.ReasoningModel, st, bus, log.With("comp", "summarize"))
 	go summ.Run(ctx)
 
 	if cfg.PushVAPIDPublicKey != "" {
@@ -178,7 +178,8 @@ func main() {
 	log.Info("thornhill up",
 		"addr", cfg.ListenAddr,
 		"source_commit", buildinfo.Commit,
-		"realtime_model", cfg.RealtimeModel,
+		"live_model", cfg.LiveModel,
+		"reasoning_model", cfg.ReasoningModel,
 		"stub", cfg.HermesBaseURL == "")
 	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Error("serve", "err", err)

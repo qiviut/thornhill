@@ -55,7 +55,7 @@ export function Transcript({ lines, active, online, onSend }: Props) {
     !active ? "Resume voice to send your draft." : "";
 
   return (
-    <section className={`panel transcript ${expanded ? "expanded" : ""}`} aria-labelledby="transcript-title">
+    <section id="transcript" className={`panel transcript ${expanded ? "expanded" : ""}`} aria-labelledby="transcript-title">
       <div className="panel-header">
         <h2 id="transcript-title"><Icon name="chat" />Transcript</h2>
         <button type="button" className="icon" onClick={() => setExpanded(!expanded)}
@@ -95,7 +95,7 @@ export function Transcript({ lines, active, online, onSend }: Props) {
           setFollowing(true);
         }
       }}>
-        <input aria-label="Text message to the desk" placeholder="Type a message…" autoComplete="off"
+        <input aria-label="Text message to the desk" placeholder="Type a message…" autoComplete="off" enterKeyHint="send"
           value={text} onChange={(e) => setText(e.target.value)} />
         <button type="submit" className="send" disabled={!!hint || !text.trim()} aria-label="Send message" title={hint || "Send message"}>
           <Icon name="send" />

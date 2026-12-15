@@ -37,5 +37,5 @@ func TestShutdownCancelsAndWaitsForOwnedDesks(t *testing.T) {
 		t.Fatal("Shutdown did not retain new-Desk admission gate")
 	}
 	// The gate must return before consulting nil runtime dependencies.
-	g.startDesk("rtc_after_shutdown")
+	g.startDesk("live_after_shutdown")
 }

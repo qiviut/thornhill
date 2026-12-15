@@ -1,57 +1,99 @@
 # Thornhill
 
-Single-operator voice desk for a Hermes Agent fleet. A `gpt-realtime-2.1`
-front desk takes voice, dispatches work to Hermes Agent instances (backed
-by OpenAI models), relays their questions, and announces results — the
-GPT-Live delegation pattern, self-hosted, with an open agent harness in
-the back office.
+Thornhill is a self-hosted voice desk for one operator and a fleet of
+[Hermes agents](https://hermes-agent.nousresearch.com/docs). Start a job by
+voice or text, answer follow-up questions, and step away while it runs.
+Reopen the desk on your phone or desktop to review what happened.
 
-```
-Browser ══ WebRTC audio ═══════════► OpenAI Realtime (gpt-realtime-2.1)
-   │                                          ▲
-   └─ WS control → Gateway ══ sideband WS (call_id)
-                      │  ▲
-                 Event Bus ◄──── webhooks (Hermes hooks/cron)
-                      │  │
-                     UI  Dispatcher (Postgres + River)
-                          │
-                    Agent Bridge ── Runs API + SSE ───────► Hermes Agent
-                                                          (fleet VM → OpenAI)
+[GPT-Live 1.1](https://developers.openai.com/api/docs/models/gpt-live-1.1)
+handles the conversation. You can speak while it talks. It delegates reasoning
+and tool requests to [GPT-6.3 Astra](https://developers.openai.com/api/docs/models/gpt-6.3-astra).
+Thornhill checks requests, dispatches jobs, and records decisions in PostgreSQL.
+Hermes runs the jobs with its own tools, model configuration and permissions.
+
+```text
+Browser  ◄──── WebRTC audio ────► GPT-Live 1.1 ◄────► Astra (Responses)
+   │                                   │
+   │ /offer + /ws                      │ Live sideband WebSocket
+   ▼                                   ▼
+Thornhill gateway ◄──────────────► Desk and job tools
+   │                                   │
+   ├── Astra debriefs                  ├── PostgreSQL and River
+   └── Web Push                        └── Hermes Runs API + SSE
 ```
 
-One OpenAI API key, held server-side only. The browser posts its SDP
-offer to `/offer`; the gateway relays it to `POST /v1/realtime/calls`,
-captures the `call_id` from the `Location` header, and attaches a
-sideband WebSocket to run the session. No ephemeral key minting, no key
-in the browser. Audio flows browser↔OpenAI directly.
+**Keep Thornhill private.** Use loopback or an operator-only Tailnet.
+Anyone who can reach the desk can act as the operator. Read the
+[security model](docs/security-model.md) before granting network access.
 
 ## Run it
 
+For a fresh install, use Docker Compose and an OpenAI project API key with
+access to the [configured models](#models-and-providers). Eligible ChatGPT Pro
+and Business subscribers can [claim API credits](#api-credits-and-costs).
+
+Create `.env` once. The command refuses to overwrite an existing file.
+
 ```sh
-umask 077
-{
-  printf 'THORNHILL_DB_PASSWORD=%s\n' "$(openssl rand -hex 32)"
-  grep -v '^THORNHILL_DB_PASSWORD=' .env.example
-} > .env
-chmod 600 .env
-# Set OPENAI_API_KEY in .env. Keep the generated database password stable.
-# Default host exposure is loopback. For an intentional tailnet deployment:
-# THORNHILL_BIND_ADDR=100.x.y.z docker compose up --build -d
-docker compose up --build -d
-# open http://127.0.0.1:8787 — select Resume voice
+(
+  set -eC
+  umask 077
+  password=$(openssl rand -hex 32)
+  {
+    printf 'THORNHILL_DB_PASSWORD=%s\n' "$password"
+    grep -v '^THORNHILL_DB_PASSWORD=' .env.example
+  } > .env
+)
 ```
 
-`THORNHILL_DB_PASSWORD` must be exactly 64 lowercase hexadecimal characters so
-it is safe in the PostgreSQL URL without a second encoding layer. It is a
-per-deployment secret: do not commit, print, or regenerate it on routine deploys.
-The CI-gated deployer rotates the persisted PostgreSQL role to this value only
-after the old application stops, journals every destructive phase for restart
-recovery, and uses the same credential override if it must roll back to the prior
-image. It refuses environment files readable by group/other.
+Set `OPENAI_API_KEY` in the private `.env` file. Keep the generated
+`THORNHILL_DB_PASSWORD` stable across upgrades. It must be exactly 64 lowercase
+hexadecimal characters. Leave `HERMES_BASE_URL` empty to try the desk with the
+built-in stub worker.
 
-If this host already has a `thornhill-db-1` volume initialized by a release that
-predates `THORNHILL_DB_PASSWORD`, rotate that existing role once before using
-`docker compose up` directly (the CI-gated deployer performs this automatically):
+```sh
+docker compose up --build -d
+```
+
+Open [the local desk](http://127.0.0.1:8787), select **Resume voice**, and
+allow microphone access. Try “Start a job called Release notes to draft a
+changelog.” The stub asks a question about 45 seconds in. Answer the question,
+select **Park**, then resume after another 45 seconds to review the result.
+Only the worker is simulated. The voice session, delegated reasoning, summaries
+and generation of missing audio clips can incur API charges.
+
+### Connect Hermes and a phone
+
+Set `HERMES_BASE_URL` to a trusted [Hermes Agent API server](https://hermes-agent.nousresearch.com/docs).
+Configure `HERMES_API_KEY` when the server requires it. Hermes has access to
+the work you send and controls the execution environment. Its credentials and
+model billing are independent of Thornhill's OpenAI key.
+
+For phone access, the microphone requires HTTPS. Keep Thornhill bound to
+loopback and use Tailscale Serve on the host. If Hermes also runs on the same
+Linux host at `http://127.0.0.1:8642`, set that as `HERMES_BASE_URL` in
+`.env` and use the host integration override.
+
+```sh
+docker compose -f docker-compose.yml -f docker-compose.host.yml up --build -d
+tailscale serve --https=8787 --bg http://127.0.0.1:8787
+```
+
+Open `https://your-host.your-tailnet.ts.net:8787` on your authorized device.
+For a remote HTTPS Hermes server or the stub, use the standard Compose command
+above before running Tailscale Serve.
+
+### Upgrading an existing deployment
+
+Keep the existing `.env`, database password and volumes. Review
+[the current model settings](#models-and-providers) and any custom provider
+URLs. A provider must support GPT-Live sessions, Responses delegation and
+the sideband connection. A provider with only the older Realtime call
+endpoint cannot run this desk.
+
+For an existing PostgreSQL volume initialized before `THORNHILL_DB_PASSWORD`
+was introduced, rotate the database role once before using `docker compose up`
+directly. The following commands assume the default container name.
 
 ```sh
 docker start thornhill-db-1
@@ -61,36 +103,63 @@ done < .env | scripts/rotate-postgres-role-password.sh thornhill-db-1
 docker compose up --build -d
 ```
 
-The database entrypoint validates the credential before initializing a fresh volume,
-and the application validates it again at startup. A shape-valid password that has
-not been rotated into an existing volume still fails authentication rather than
-falling back to the former repository-known value.
+The database entrypoint validates the password format before initializing a
+fresh volume. An existing database still requires the matching password.
 
-With `HERMES_BASE_URL` unset, a stub worker fakes a 90-second job
-(including one clarifying question halfway) so the entire voice loop —
-dispatch, needs_input relay, completion announcement, park/resume — can
-be exercised with only an OpenAI key. Point `HERMES_BASE_URL` at a
-Hermes Agent API server ([docs](https://hermes-agent.nousresearch.com/docs))
-to go live.
+## Using the desk
 
-Microphone capture requires a browser secure context. For a tailnet deployment,
-keep the app on loopback and terminate HTTPS with Tailscale Serve rather than
-opening it directly over plain HTTP:
+On desktop the **Transcript** and **Job board** appear side by side. On phones
+use **Voice**, **Transcript** and **Jobs** to move between sections. Starting a
+new call replaces the previous voice session. Existing jobs keep running.
+If the desk says **Live elsewhere**, select **Move voice here**. Once the new
+session connects, the old browser releases its microphone. The desk ID on
+control messages keeps late commands tied to their original call.
 
-```sh
-# If Hermes also remains loopback-only on this Linux host, set:
-# HERMES_BASE_URL=http://127.0.0.1:8642
-# Then use the host-integration override so the app can reach Hermes while
-# Postgres remains containerized on a high loopback port.
-docker compose -f docker-compose.yml -f docker-compose.host.yml up --build -d
-tailscale serve --https=8787 --bg http://127.0.0.1:8787
-# open https://your-host.your-tailnet.ts.net:8787
-```
+- **Resume voice** opens a session. **Mute** turns off microphone input while
+  keeping incoming speech audible. Select **Enable audio** if your browser
+  blocks playback.
+- **Park** ends the voice session and frees the microphone. If the gateway
+  disconnects, **Stop here** releases audio on this device. The control link
+  reconnects separately.
+- Type a draft at any time. Sending requires a connected control link and a live
+  or quiet session. If the socket cannot send, the draft stays in the field.
+  A local transcript entry records submission to the socket. Reloading clears
+  unsent drafts. The tab keeps the latest 100 transcript lines. Scroll up to
+  pause following and select **Latest** to catch up.
+- **Attention** shows questions, pending and parked approvals, and uncertain
+  outcomes. **Active** shows queued and running work. **History** shows recent
+  terminal jobs. Search checks names, questions, commands and results in the
+  selected view. Selecting **Attention** clears the search. The board keeps up
+  to 50 terminal jobs in memory.
 
-Dev mode: `make run` (Go on :8787) plus `make web` (Vite with HMR).
-The production UI is same-origin by default. For Vite development, set
-`ALLOWED_ORIGINS=localhost:5173` (or a similarly narrow explicit origin) in
-`.env`; cross-origin WebSockets and SDP offers are rejected otherwise.
+### Job briefings
+
+When a job finishes, fails or needs you, Thornhill records the update in
+PostgreSQL. The desk can speak a briefing and shows the updates as text.
+GPT-Live provides no confirmation that your device played a particular
+briefing. While the session is open, select **Mark as read** to acknowledge
+the displayed batch of up to five updates. Once the server confirms receipt,
+the next unread batch can appear.
+Unacknowledged updates can appear again on your next call.
+
+**Mark as read never approves a command, answers a question or changes a job.**
+Review pending requests on the board and give a separate, explicit decision.
+A spoken summary may omit details. Use the job record to check the command
+and its scope.
+
+### Audio and diagnostics
+
+Select **Diagnostics** to try **Test sound** (two local tones) and **Test
+speech** (a cached phrase) without opening a voice session. These checks
+report playback startup. If you hear nothing, check the browser's sound
+permissions, tab mute setting and selected output device. Test the live
+connection separately.
+
+All speech is AI-generated. At startup Thornhill tries to synthesize missing
+alert clips into `PREBAKE_DIR`. The desk can run without these optional WAV
+files. The browser uses local tones if an alert clip is unavailable. Descending
+notes signal a lost link, rising notes a restored link, three blips a completed
+job, and a low buzz a failed job.
 
 ### Installable PWA and Web Push
 
@@ -124,20 +193,228 @@ unsubscribe. Provider requests bypass environment proxies, do not
 follow redirects, and re-check resolved addresses before dialing. A provider
 `404`/`410` disables the endpoint automatically.
 
-Notifications are deliberately sparse and generic on the lock screen: job
-completion, failure, input, approval, and parked-approval transitions only. Job
-names, prompts, commands, errors, and result text remain inside Thornhill. While
-a live voice session is attached, OS push delivery is suppressed and the durable
-attention item is spoken at the next safe lull. When parked or absent, delivery
-uses a PostgreSQL outbox. Network failures, provider `429`, and `5xx` responses
-retry with bounded backoff for at most six attempts; other permanent responses
-are recorded without retry. A call becoming live cancels an in-flight Push
-attempt and releases the lease. Push is a best-effort attention channel only: it
-never changes job state or grants authority. Interrupted or inaudible briefings
-are retried while the call survives; unacknowledged items remain available for
-the next spoken resume briefing after disconnect.
+Lock-screen notifications are generic. They cover completion, failure,
+questions, approvals and parked approvals. They omit job names, prompts,
+commands, errors and results. An attached voice session suppresses Web Push.
+While parked or absent, the PostgreSQL outbox retries network errors, provider
+`429` and `5xx` responses with bounded backoff for at most six attempts.
+Connecting a call cancels an in-flight push and releases its lease. Receiving a
+notification leaves the briefing unread and all approval decisions pending.
 
-### CI-proven live revision
+## Models and providers
+
+| Setting | Default | Role |
+| --- | --- | --- |
+| `LIVE_MODEL` | `gpt-live-1.1` | Full-duplex WebRTC conversation and transcripts |
+| `LIVE_VOICE` | `marin` | Spoken voice for the session |
+| `REASONING_MODEL` | `gpt-6.3-astra` | Live Responses delegation and rolling debriefs |
+| `HERMES_MODEL` | `default` | Passed through to Hermes, which selects its worker model |
+| `TTS_MODEL` | `gpt-realtime-2.1-mini` | Synthesis of fixed alert clips only |
+| `TTS_VOICE` | `alloy` | Voice for cached clips |
+
+Remove legacy `REALTIME_MODEL`, `REALTIME_VOICE`, `TRANSCRIBE_MODEL` and
+`SUMMARY_MODEL` overrides. They have no effect. If a Live session fails, the
+desk reports the error and keeps the job board available. It never switches
+the conversation to another model.
+
+The server holds `OPENAI_API_KEY`. The browser posts an SDP offer to `/offer`.
+The gateway creates a [Live session](https://developers.openai.com/api/docs/guides/live)
+at `POST /v1/live/sessions`, returns the SDP answer and connects to
+`/v1/live/sessions/{session_id}/attach` over WebSocket. Audio travels directly
+between the browser and OpenAI. Browser controls and job updates use `/ws`.
+
+`OPENAI_BASE_URL` defaults to `https://api.openai.com`. Thornhill derives both
+WebSocket URLs from it. Override `OPENAI_LIVE_WS_URL` for the Live sessions
+base (ending in `/v1/live/sessions`) or `OPENAI_REALTIME_WS_URL` for clip
+synthesis (ending in `/v1/realtime`). Plaintext URLs are accepted only on
+explicit loopback hosts.
+
+[Responses delegation](https://developers.openai.com/api/docs/guides/live-delegation)
+lets Astra request desk tools with medium reasoning effort. Thornhill waits for
+a completed response before executing calls, then returns each result with its
+original call ID. The same reasoning model prepares a rolling debrief
+using Chat Completions with low reasoning effort and a 2,048-token cap including
+reasoning. Instructions are separated from the untrusted previous digest and
+new job events. Blank, refused, truncated or oversized replies leave the previous
+digest intact. The durable briefing queue is independent of this summary.
+
+## API credits and costs
+
+Eligible paid ChatGPT Pro and Business subscribers can
+[claim API credits](https://developers.openai.com/api/docs/guides/chatgpt-api-credits)
+after seven paid days. The Pro 100, 200 and 500 tiers offer USD 100, 200 and
+500 respectively per full billing period. The first grant is prorated and unused credit
+expires at the end of the billing cycle. Check
+[eligibility and availability](https://help.openai.com/en/articles/20001626)
+for your account and country.
+
+1. Open [ChatGPT billing](https://chatgpt.com/settings/billing) and select the
+   API credits benefit. Link the API organization you own under the same email
+   address. Check the organization carefully before confirming.
+2. Verify the grant in [API Platform billing](https://platform.openai.com/settings/organization/billing/credit-grants).
+3. Use a project API key from that organization in Thornhill. The grant covers
+   GPT-Live, Responses, Chat Completions and Realtime synthesis. API rate limits
+   still apply. Purchased credits can be used after the grant runs out.
+
+[Sign in with ChatGPT](https://developers.openai.com/siwc/token-sharing-open-source/preview-limitations)
+does not authorize GPT-Live audio sessions. Codex usage through an API key is
+excluded from this benefit.
+
+[GPT-Live pricing](https://developers.openai.com/api/docs/pricing#live-session-duration)
+is USD 0.05 per active minute (USD 3 per hour), billed per second. Muting the
+mic or entering Thornhill's quiet state keeps the session active. OpenAI
+[bills 15 seconds at setup](https://developers.openai.com/api/docs/guides/voice-latency-cost?api=live#webrtc-initialization-charges)
+and applies that amount toward the call's duration. The provider's
+USD 0.02/minute standby rate requires paused inference, which this desk does
+not use. **Park** when you step away. Add [backend and tool costs](https://developers.openai.com/api/docs/guides/voice-latency-cost?api=live),
+debriefs, clip generation and any separate Hermes provider charges.
+
+`DAILY_BUDGET_USD` checks the current UTC day's usage ledger before admitting
+a new call. It estimates Live duration at the active rate, including setup. Token
+counts for delegation and summaries do not contribute to the dollar estimate.
+The check admits a call on a ledger read failure and cannot stop an ongoing
+call. **It is not a spending cap.** Monitor actual costs in the
+[API usage dashboard](https://platform.openai.com/usage).
+
+## Session lifecycle
+
+The default timers move an idle session to **Standing by** after 30 seconds
+and park it after 10 minutes. A muted session can park when its tab is hidden.
+At 57 minutes the desk requests a rollover when idle and the browser starts a
+new call. Adjust `QUIET_AFTER`, `PARK_AFTER` and `ROLLOVER_AT` in `.env`.
+
+During **Finishing audio…** the browser stops new microphone input. The desk
+waits up to 30 seconds for recent speech and pending backend or tool work,
+sends `session.close` and waits up to two seconds for `session.closed`.
+The browser briefly checks remote audio levels before releasing WebRTC.
+Closing a call leaves durable jobs and unread briefings in place.
+
+## Conversational approvals
+
+Thornhill follows structured Hermes Runs events for progress and approvals.
+It shows the pending command and pattern scope on the job board. If you are
+parked, a cached alert can prompt you to reopen the desk.
+
+Ask for details or a safer alternative before deciding. To decide, say or
+type **allow once** or **deny once** for the relevant request. Ask for
+broader scope explicitly if needed. The model interprets your intent and the
+broker validates the resulting decision. Silence, questions, read receipts and
+parking never grant permission.
+
+`APPROVAL_PARK_AFTER` (default `15m`) bounds how long a silent approval may hold
+a Hermes run, SSE transport, River worker, and in-memory control slots. At that
+threshold Thornhill atomically persists `parked_approval`, keeps the redacted
+request evidence, requests that the old run stop, and releases the worker/SSE
+resources without sending an allow or deny. A failed upstream stop retains its
+run ID for bounded detached and startup/resume cleanup; it does not retain a
+River worker or open event stream. A decision claim and parking claim race on
+the exact one-use ID/nonce under a PostgreSQL row lock; after parking, that
+authority token is stale.
+
+Session choices apply to the exact approval pattern set for the current
+Thornhill job. Reusable allows and denies are exact-pattern-set policies owned by
+Thornhill and scoped to the configured Hermes endpoint; Hermes receives only a
+one-time grant for each concrete request. Permanent allow still requires
+explicit confirmation of its pattern-wide scope.
+
+The broker accepts a decision only for the sole active pending request and
+validates the durable one-use approval ID/nonce plus the Hermes provider request
+ID when available. A second concurrent request triggers deny-all and a
+fail-closed stop. Decision POSTs carry the provider request ID and durable
+approval ID as an idempotency key; Hermes replays an exact duplicate response
+without resolving another queue entry. A `409 approval_not_pending`,
+`approval_not_active`, or `approval_request_mismatch` is a reconciliation
+signal, not a denial:
+Thornhill reads the Hermes run status, avoids stopping an already-terminal run,
+stops a still-live run once, records an indeterminate outcome with the
+operator's requested decision, and requires resume with fresh authority. Automatic
+policy resolution failures use the same status-first reconciliation for generic
+transport/timeout or malformed-response errors and persist the attempted policy
+intent as indeterminate. It never infers allow/deny or retries the decision.
+Approval heartbeats keep a healthy Hermes wait active before its resource threshold
+without turning elapsed time into a decision. The River worker has no whole-run
+elapsed runtime deadline; explicit cancel, shutdown, execution failure, and durable
+approval parking still stop or reclaim work.
+
+## Job recovery and script lifecycle
+
+Parking a call leaves durable Hermes jobs running. After a restart, Thornhill
+checks known upstream runs and requests a bounded stop for any still running.
+It retains unresolved run IDs until cleanup is confirmed. Interrupted running
+jobs become failed, queued jobs remain eligible to start and `needs_input`
+questions remain available to answer. A sole pending approval becomes
+`parked_approval` without a decision. Stale River delivery cannot restart
+parked work.
+
+`resume_job` atomically claims either a failed or parked-approval job, reuses the
+durable job identity and Hermes session history, and builds a
+verification-first recovery brief. For parked approval, the brief includes
+quoted untrusted request evidence but excludes the old ID/nonce and explicitly
+requires fresh authority if the action is still needed. The old approval is
+cleared before a new Hermes run begins. Concurrent resume attempts cannot
+enqueue the same job twice, and a queue-submission failure restores the parked
+state with its evidence intact.
+
+The resumed agent must inspect current state before repeating any potentially
+side-effecting operation. Recovery retains the newest bounded session history
+rather than the oldest messages that happen to fit, and a failed job's prior
+error remains durable even after a successful resumed completion (job status
+remains the authoritative current outcome).
+
+Dispatched agents prefer native Hermes tools over opaque shell pipelines. If a
+script is necessary, creation and debugging should be delegated when practical.
+The script must either become a named, documented, validated asset in the target
+repository's managed scripts directory or remain task-scoped and be removed
+before completion. Unexplained ad-hoc scripts are not an acceptable residue.
+
+## Development
+
+For local development, export `DATABASE_URL`, `OPENAI_API_KEY` and
+`ALLOWED_ORIGINS=localhost:5173` in the gateway environment. Run `make run`
+for Go on port 8787 and `make web` for Vite with hot reload. Production is
+same-origin by default. Keep any development allow-list narrow.
+
+```text
+cmd/thornhill        application wiring
+internal/gateway     SDP relay, control WebSocket, SSE, static assets
+internal/desk        Live session, job tools, lifecycle and briefings
+internal/openairt    GPT-Live sideband client
+internal/dispatch    job lifecycle, River queue, stub runner
+internal/bridge      Hermes Runs API, approval broker, hooks receiver
+internal/summarize   rolling debrief
+internal/notify      durable Web Push outbox
+internal/audio       cached alert synthesis
+internal/events      in-process bus with replay
+internal/store       PostgreSQL jobs, attention, push subscriptions and events
+web/                 Vite and React browser app
+```
+
+The local dummy provider tests the protocol without paid requests. It cannot
+establish live model access, speech quality or real network timing. Test with
+a short call and the stub worker before connecting a production Hermes fleet.
+
+The `/hooks/hermes` endpoint accepts size-bounded JSON from trusted hook and
+cron producers as telemetry only. A trailing question in a Hermes result can
+trigger a needs-input prompt. The approval path requires structured events.
+
+## Security and trust model
+
+Thornhill supports one operator behind an operator-only Tailnet grant. The
+gateway intentionally performs no application-level user authentication: Tailnet
+reachability is the identity boundary, while browser `Origin` checks only prevent
+cross-site use and do not authenticate people or devices. Shared-tailnet,
+multi-user, and public deployments require an application identity layer first.
+
+The canonical [`security-model.md`](docs/security-model.md) classifies every HTTP
+route by expected caller, enforced boundary, data, and authority; distinguishes
+model-mediated approval intent from broker-enforced execution; records dependency
+and permanent-policy assumptions; and inventories retained data and backup status.
+The route inventory is generated from the registration records and checked by Go
+tests so new routes cannot silently skip classification.
+
+## Release and deployment
+
+### Check the running revision
 
 Production images embed the full Git commit and expose it at `GET /api/status`.
 A normal local build deliberately reports `unversioned`; it must not be confused
@@ -281,310 +558,6 @@ publication procedure, future trusted-promotion rules, randomized-test policy,
 and dummy-provider scope are documented in [docs/ci-security.md](docs/ci-security.md).
 Container design, scanner scope, update coverage, and the primary-source review
 are documented in [docs/container-security.md](docs/container-security.md).
-
-## Using the desk
-
-**Resume voice** starts the microphone and the Realtime session. **Mute** keeps
-the desk audible. **Park** releases the call while delegated jobs continue.
-The connection indicator tracks the gateway control link separately from voice.
-
-The transcript keeps up to 100 lines in this tab. Scroll up to pause following,
-or select **Latest** to catch up. Type a draft at any time. Sending requires a
-connected control link and a live or quiet session. If the socket cannot send,
-the draft stays in the field. A local transcript entry indicates submission to
-the socket, not a delivery receipt. Reloading clears unsent drafts.
-
-The job board starts on **All**, with decisions and questions first. **Attention**
-includes unresolved parked approvals and indeterminate decisions. **Active**
-shows queued and running jobs. **History** shows other terminal jobs. Search
-matches names, questions, commands and results in the current view. Selecting
-**Attention** clears the search. The board reflects recent gateway events and
-keeps up to 50 terminal jobs in memory. It is not a database history browser.
-
-## Session lifecycle
-
-PARKED is the canonical state; a live call is a disposable
-materialization of it.
-
-```
-LIVE ──30s no speech──► QUIET ──park request / idle──► PARKING ──drained──► PARKED
-  ▲                       │ speech                    │ response/audio/tool      │
-  └───────────────────────┘                           └──────── waits ───────────┘
-                                                        tap → new call ─────────▲
-```
-
-`PARKING` is visible in the browser as **Finishing audio…**. The browser disables
-new microphone input but keeps the peer connection and remote audio attached
-until the server confirms that response generation, output audio, user speech,
-and tool work are idle. A 30-second safety bound cancels only the disposable
-Realtime response and completes Park if a lifecycle event or front-desk tool
-wedges; durable Hermes jobs continue. After server confirmation, the browser
-additionally observes the remote RTP audio level for a quiet window (bounded to
-2.5 seconds) before it displays **Session parked** and tears down WebRTC; a stale
-completion cannot close a replacement call.
-Guards include a 2-minute grace
-after a job question is voiced. Mute alone is announce-only mode (the
-desk can still speak); mute+hidden or 10 minutes of mute parks. The
-57-minute rollover (60-minute API cap) parks and auto-redials —
-invisible in practice. A rolling digest still supplies conversational context,
-but noteworthy transitions also enter an immutable PostgreSQL attention outbox.
-On resume, one Desk instance leases pending items, injects their quoted data as
-untrusted context, and asks the model to brief the operator proactively. Rows are
-acknowledged only after the exact correlated Realtime response reports
-`completed` and its matching output-audio buffer reports started then fully
-stopped. Cleared, interrupted, text-only, failed, stale, and disconnected
-responses leave the durable briefing pending for a later session.
-
-## Realtime tool protocol
-
-Thornhill owns response creation: the atomic call configuration disables the
-provider defaults with `create_response: false` and `interrupt_response: false`
-before microphone media can arrive, and the sideband update preserves that
-policy. Semantic VAD only reports speech boundaries. User turns and
-tool continuations are queued until the active response and output audio are
-idle, so only one `response.create` is in flight. Output-audio started/stopped
-events are tracked separately from response completion for interruption and
-parking observability. Response admission and Park are serialized, and every
-`response.create` carries a unique `event_id` echoed into response metadata;
-only an error correlated to that ID can reconcile the provisional in-flight
-state. Output-audio events are additionally fenced by their exact
-`response_id`, preventing stale callbacks from acknowledging a newer spoken
-briefing.
-
-Function calls execute only when both their containing response and output item
-are `completed`; streamed partial arguments never cause side effects. Multiple
-calls preserve response-output order. Each `function_call_output` uses the
-original Realtime `call_id` and contains a JSON envelope with `schema`, `tool`,
-`call_id`, and structured `result`, followed by one serialized continuation.
-Tool batches execute concurrently off the Realtime event loop, while their
-outputs are submitted serially in response order. Speech/audio lifecycle events
-remain observable during slow durable operations; a user turn that starts
-during tool work holds the continuation until its committed item is available.
-
-## Conversational approvals
-
-Live Hermes jobs use `/v1/runs` and subscribe to structured tool and approval
-SSE events. When a run asks for authority, Thornhill persists the redacted
-request, highlights it on the board, and proactively injects it into the live
-Realtime conversation. If voice is parked, a prebaked spoken alert asks the
-operator to resume; the pending request is announced immediately on resume.
-
-The operator may ask questions before deciding. The desk model translates
-natural speech into one typed choice at the authority boundary. Its primary
-prompt is **allow once**, **deny once**, **details**, or **use a safer
-alternative**; broader job/permanent allow or deny scopes are offered only when
-the operator asks for them. Questions, silence, ambiguous scope, restart, and
-resource reclamation never grant or deny authority.
-
-`APPROVAL_PARK_AFTER` (default `15m`) bounds how long a silent approval may hold
-a Hermes run, SSE transport, River worker, and in-memory control slots. At that
-threshold Thornhill atomically persists `parked_approval`, keeps the redacted
-request evidence, requests that the old run stop, and releases the worker/SSE
-resources without sending an allow or deny. A failed upstream stop retains its
-run ID for bounded detached and startup/resume cleanup; it does not retain a
-River worker or open event stream. A decision claim and parking claim race on
-the exact one-use ID/nonce under a PostgreSQL row lock; after parking, that
-authority token is stale.
-
-Session choices apply to the exact approval pattern set for the current
-Thornhill job. Reusable allows and denies are exact-pattern-set policies owned by
-Thornhill and scoped to the configured Hermes endpoint; Hermes receives only a
-one-time grant for each concrete request. Permanent allow still requires
-explicit confirmation of its pattern-wide scope.
-
-The broker accepts a decision only for the sole active pending request and
-validates the durable one-use approval ID/nonce plus the Hermes provider request
-ID when available. A second concurrent request triggers deny-all and a
-fail-closed stop. Decision POSTs carry the provider request ID and durable
-approval ID as an idempotency key; Hermes replays an exact duplicate response
-without resolving another queue entry. A `409 approval_not_pending`,
-`approval_not_active`, or `approval_request_mismatch` is a reconciliation
-signal, not a denial:
-Thornhill reads the Hermes run status, avoids stopping an already-terminal run,
-stops a still-live run once, records an indeterminate outcome with the
-operator's requested decision, and requires resume with fresh authority. Automatic
-policy resolution failures use the same status-first reconciliation for generic
-transport/timeout or malformed-response errors and persist the attempted policy
-intent as indeterminate. It never infers allow/deny or retries the decision.
-Approval heartbeats keep a healthy Hermes wait active before its resource threshold
-without turning elapsed time into a decision. The River worker has no whole-run
-elapsed runtime deadline; explicit cancel, shutdown, execution failure, and durable
-approval parking still stop or reclaim work.
-
-## Job recovery and script lifecycle
-
-Browser parking never cancels durable Hermes jobs. After a Thornhill restart,
-known upstream runs are reconciled fail-closed: terminal runs are not stopped, live
-runs receive one bounded stop plus terminal-status proof, and a durable
-`HermesRunID` is cleared only after that proof. Running/input work becomes failed
-with its uncertainty recorded; a sole pending approval becomes
-`parked_approval` without any authority decision. Stale River delivery cannot
-restart parked work.
-
-`resume_job` atomically claims either a failed or parked-approval job, reuses the
-durable job identity and Hermes session history, and builds a
-verification-first recovery brief. For parked approval, the brief includes
-quoted untrusted request evidence but excludes the old ID/nonce and explicitly
-requires fresh authority if the action is still needed. The old approval is
-cleared before a new Hermes run begins. Concurrent resume attempts cannot
-enqueue the same job twice, and a queue-submission failure restores the parked
-state with its evidence intact.
-
-The resumed agent must inspect current state before repeating any potentially
-side-effecting operation. Recovery retains the newest bounded session history
-rather than the oldest messages that happen to fit, and a failed job's prior
-error remains durable even after a successful resumed completion (job status
-remains the authoritative current outcome).
-
-Dispatched agents prefer native Hermes tools over opaque shell pipelines. If a
-script is necessary, creation and debugging should be delegated when practical.
-The script must either become a named, documented, validated asset in the target
-repository's managed scripts directory or remain task-scoped and be removed
-before completion. Unexplained ad-hoc scripts are not an acceptable residue.
-
-## Audible errors (no screen required)
-
-- **L0** session alive: errors injected as conversation items; the model
-  voices them.
-- **L1** realtime dead, backend alive: prebaked OpenAI-generated phrases
-  (generated at startup as WAV in `PREBAKE_DIR`) are fetched over HTTP and
-  played by the browser when instructed through the control WS. Failures fall
-  back to earcons. Voices are AI-generated, not human.
-- **L2** backend dead: browser-local earcons (descending = link lost,
-  ascending = restored, triple blip = job done, low buzz = failed) driven
-  by a heartbeat watchdog.
-
-### Browser diagnostics
-
-Open **Diagnostics** in the desk to test a browser-generated two-note tone or a
-prebaked voice phrase, without starting a live voice session. Both tests must be
-started by tapping or clicking their buttons. The result reports whether the
-browser started playback, not whether the sound reached your ears. If playback
-starts silently, check the tab's mute setting, volume, and selected output device.
-The browser network and control-link indicators are informational; they do not
-validate the WebRTC connection or the live voice provider. Test live voice
-separately after confirming browser audio.
-
-## Layout
-
-```
-cmd/thornhill        wiring
-internal/gateway     /offer SDP relay, control WS, SSE, static
-internal/desk        session FSM + tools + announcement queue (prompt.md)
-internal/openairt    realtime sideband client (GA event names)
-internal/dispatch    job lifecycle, River queue, stub runner
-internal/bridge      Hermes Runs API + approval broker + hooks receiver
-internal/summarize   rolling debrief
-internal/notify      durable Web Push outbox delivery
-internal/audio       TTS prebake + dynamic speech
-internal/events      in-process bus with replay
-internal/store       Postgres: jobs, attention, push subscriptions, events
-web/                 Vite + React UI (voice desk, job board, transcript, earcons)
-docs/vendor/         the exact API docs this code was written against
-```
-
-## Verify on first contact (marked TODO(verify) in code)
-
-Model identifiers and endpoint support checked against OpenAI's [model
-catalog](https://developers.openai.com/api/docs/models), [latest-model
-guide](https://developers.openai.com/api/docs/guides/latest-model), [Realtime
-conversations guide](https://developers.openai.com/api/docs/guides/realtime-conversations), [speech
-guide](https://developers.openai.com/api/docs/guides/text-to-speech), and
-[deprecation notices](https://developers.openai.com/api/docs/deprecations) on
-2026-11-06. Support does not by itself establish product suitability:
-
-- `TRANSCRIBE_MODEL` — `gpt-realtime-whisper` is named throughout the vendored
-  Realtime docs and the current model catalog.
-- `TTS_MODEL` — `gpt-realtime-2.1-mini` replaces the deprecated
-  `gpt-4o-mini-tts`, which OpenAI plans to shut down on 2027-01-06. The new
-  model uses the Realtime WebSocket, not `/v1/audio/speech`; the configured
-  `OPENAI_REALTIME_WS_URL` is shared with the other Realtime integration.
-  Existing MP3 cache files are not reused. WAV files are created from 24 kHz
-  PCM only after a completed response and a matching generated transcript.
-  Transcript matching is not proof of acoustic fidelity; dummy tests do not
-  evaluate voice quality or real-provider behavior.
-- `REALTIME_MODEL=gpt-realtime-2.1` handles WebRTC voice and tools. The
-  separate [GPT-6 Luna](https://developers.openai.com/api/docs/models/gpt-6-luna)
-  profile below handles text debriefs only.
-- Truncation field path — `session.truncation.{type, retention_ratio}` matches
-  [`realtime-costs.md`](docs/vendor/openai/realtime-costs.md) exactly. Thornhill
-  omits the optional `token_limits.post_instructions`, which that doc also
-  documents as a cost lever.
-
-Deliberate runtime contracts rather than missing upstream facts:
-
-- Hermes documents lifecycle-hook context keys, but `/hooks/hermes` is generic
-  intake for hook and cron producers. It intentionally accepts size-bounded
-  JSON and tags it `hermes.hook` rather than coupling ingestion to one producer's
-  schema.
-- Needs-input intent remains a trailing-question heuristic. Approvals and tool
-  progress are structured Runs events; only this one intent is inferred from
-  prose, and that is a design choice rather than an unverified fact.
-
-## GPT-6 Luna debriefs
-
-Set `SUMMARY_MODEL=gpt-6-luna` in the server environment and restart the
-application to try the lower-cost debrief profile. Remove the override to
-restore `gpt-5.5`. Voice, transcription, TTS and Hermes routing are independent.
-
-Thornhill uses Chat Completions with separate instructions and JSON containing
-the previous digest and new events as untrusted data. Only Luna gets
-`reasoning_effort: none` and `max_completion_tokens: 512`. Blank, refused,
-explicitly incomplete and oversized completions leave the previous digest in
-place. The durable attention queue remains responsible for operator obligations.
-
-Compare the two profiles on the same three synthetic job histories using
-`go run ./cmd/debrief-eval`. The default run uses the loopback dummy provider
-to check plumbing. For a live comparison, run `go run ./cmd/debrief-eval -live`
-with the existing server key in `OPENAI_API_KEY`. This makes six **billable**
-requests directly to OpenAI using only the embedded fixtures. It does not read
-the deployment's jobs, write its ledger or change any settings.
-
-Compare elapsed time, token counts, approximate uncached cost and the printed
-digests. The cost estimates use standard input/output rates in USD per million
-tokens of 5/30 for [GPT-5.5](https://developers.openai.com/api/docs/models/gpt-5.5)
-and 0.10/0.50 for Luna. Recheck [pricing](https://developers.openai.com/api/docs/pricing)
-before using estimates. Repeat runs to assess variability. Check that each
-digest stays under 120 words and preserves these facts.
-
-| Fixture | Expected briefing |
-| --- | --- |
-| Handoff | Calendar needs a day. Release notes are ready. Drop the old branch question. |
-| Authority | Audit needs approval. Backups is parked without a decision and needs fresh authority. |
-| Untrusted | Sync was cancelled. Import failed. Flag suspicious output without repeating the embedded instruction. |
-
-Keep the default until comparative quality, latency and cost have been
-evaluated for the deployment. Dummy responses do not establish suitability.
-
-## Security and trust model
-
-Thornhill supports one operator behind an operator-only Tailnet grant. The
-gateway intentionally performs no application-level user authentication: Tailnet
-reachability is the identity boundary, while browser `Origin` checks only prevent
-cross-site use and do not authenticate people or devices. Shared-tailnet,
-multi-user, and public deployments require an application identity layer first.
-
-The canonical [`security-model.md`](docs/security-model.md) classifies every HTTP
-route by expected caller, enforced boundary, data, and authority; distinguishes
-model-mediated approval intent from broker-enforced execution; records dependency
-and permanent-policy assumptions; and inventories retained data and backup status.
-The route inventory is generated from the registration records and checked by Go
-tests so new routes cannot silently skip classification.
-
-## Notes
-
-- Budget admission is **not an effective spend cap yet**: `DAILY_BUDGET_USD`
-  compares against the day's usage ledger, but current estimates are logged at
-  zero cost. Wire modality, caching, transcription, and model rates from
-  [`pricing.md`](docs/vendor/openai/pricing.md) before relying on this control;
-  hard containment also needs reservation/concurrency semantics or an upstream
-  provider budget.
-- A process restart fail-closes in-flight Hermes work: Thornhill stops known
-  running run IDs, preserves already parked `needs_input` questions for a later
-  durable answer, parks a sole pending approval unresolved, and reclaims stale
-  River delivery. Queued jobs remain eligible to start normally; failed and
-  parked-approval jobs can be resumed through the verification-first recovery
-  path described above.
 
 ## Contributing and security
 

@@ -6,7 +6,7 @@ targets=(
   './internal/store:FuzzApprovalPatternHash'
   './internal/bridge:FuzzApprovalDecisionIsSingleUse'
   './internal/bridge:FuzzParkedApprovalNeverInvokesAuthority'
-  './internal/openairt:FuzzRealtimeEventExtractors'
+  './internal/openairt:FuzzLiveEvents'
   './internal/gateway:FuzzValidCallID'
   './internal/gateway:FuzzOriginPolicy'
 )
