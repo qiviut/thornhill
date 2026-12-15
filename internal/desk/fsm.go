@@ -6,9 +6,9 @@
 //	  └─────────────────────┘                                  resume (new call) ──────┘
 //
 // PARKED is the canonical persistent state; a live call is a disposable
-// materialization of it. Guards: never park mid-response, while output audio
-// is draining, during operator speech, or mid-tool round-trip; honor a grace
-// window after a needs_input question was voiced.
+// materialization of it. Delay idle park during responses, recent transcript
+// activity from either speaker, tool round trips, and the question grace window.
+// Only the browser observes local audio playback.
 package desk
 
 import (
@@ -45,7 +45,7 @@ type FSMConfig struct {
 	MuteParkAfter time.Duration
 	// Grace after voicing a needs_input question before idle-parking.
 	QuestionGrace time.Duration
-	// Maximum time to wait for disposable Realtime generation/audio/tool work
+	// Maximum time to wait for disposable Live generation/audio/tool work
 	// to drain. Durable jobs are not cancelled when this fallback fires.
 	ParkDrainAfter time.Duration
 }
@@ -69,8 +69,8 @@ type FSM struct {
 	callStart       time.Time
 	lastSpeech      time.Time // either party
 	inFlight        bool      // a response has been requested or is generating
-	audioPlaying    bool      // WebRTC output has not drained yet
-	userSpeaking    bool      // VAD has an open operator turn
+	audioPlaying    bool      // output transcript is still growing
+	userSpeaking    bool      // input transcript is still growing
 	toolPending     bool      // a function call awaits its output
 	muted           bool
 	hidden          bool
@@ -229,7 +229,7 @@ func (f *FSM) Disconnected() ParkReason {
 }
 
 // RequestPark enters a visible draining state. Tick completes the park only
-// after generation, playback, operator speech, and tool output have all ended.
+// after backend work and the most recent transcript fragments have drained.
 func (f *FSM) RequestPark(now time.Time, reason ParkReason) {
 	f.mu.Lock()
 	defer f.mu.Unlock()

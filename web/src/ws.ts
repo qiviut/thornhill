@@ -41,6 +41,9 @@ export class ControlLink {
   private ws: WebSocket | null = null;
   private readonly cb: LinkCallbacks;
   private readonly runtime: ControlLinkRuntime;
+  // Keep the full replay window plus the pinned session and briefing events.
+  // A gateway restart reuses sequence numbers, so include timestamps too.
+  private readonly recent = new Set<string>();
   private lastBeat = 0;
   private up = false;
   private backoff = 1000;
@@ -101,7 +104,15 @@ export class ControlLink {
         return;
       }
       this.lastBeat = this.runtime.now();
-      if (msg.type === "event") this.cb.onEvent(msg.event);
+      if (msg.type !== "event") return;
+      const key = `${msg.event.seq}:${msg.event.ts}`;
+      if (this.recent.has(key)) return;
+      this.recent.add(key);
+      if (this.recent.size > 512) {
+        const oldest = this.recent.values().next();
+        if (!oldest.done) this.recent.delete(oldest.value);
+      }
+      this.cb.onEvent(msg.event);
     };
     ws.onclose = () => {
       if (this.ws !== ws) return;
@@ -143,21 +154,36 @@ export class ControlLink {
     this.cb.onLink(up);
   }
 
-  send(obj: Record<string, unknown>): boolean {
-    if (this.ws?.readyState !== 1) return false;
-    this.ws.send(JSON.stringify(obj));
-    return true;
+  get connected(): boolean {
+    return this.up && this.ws?.readyState === 1;
   }
 
-  sendState(muted: boolean, hidden: boolean): boolean {
-    return this.send({ type: "state", muted, hidden });
+  private send(deskID: string, obj: Record<string, unknown>): boolean {
+    if (!deskID || this.ws?.readyState !== 1) return false;
+    // Account for JSON escaping and UTF-8 before sending any operator frame.
+    const data = JSON.stringify({ ...obj, desk_id: deskID });
+    if (new TextEncoder().encode(data).length > 32 * 1024) return false;
+    try {
+      this.ws.send(data);
+      return true;
+    } catch {
+      return false;
+    }
   }
 
-  sendText(text: string): boolean {
-    return this.send({ type: "text", text });
+  sendState(deskID: string, muted: boolean, hidden: boolean): boolean {
+    return this.send(deskID, { type: "state", muted, hidden });
   }
 
-  sendPark(): boolean {
-    return this.send({ type: "park" });
+  sendText(deskID: string, text: string): boolean {
+    return this.send(deskID, { type: "text", text });
+  }
+
+  acknowledgeBriefing(deskID: string, id: string): boolean {
+    return !!id.trim() && this.send(deskID, { type: "briefing_ack", id });
+  }
+
+  sendPark(deskID: string): boolean {
+    return this.send(deskID, { type: "park" });
   }
 }

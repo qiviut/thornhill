@@ -19,18 +19,18 @@ import (
 
 type Config struct {
 	// --- required ---
-	OpenAIKey   string // OPENAI_API_KEY: the single key for realtime, TTS and summaries
+	OpenAIKey   string // OPENAI_API_KEY: server-side key for Live, reasoning and TTS
 	DatabaseURL string // DATABASE_URL: postgres://...
 
 	// --- openai ---
 	OpenAIBaseURL       string // OPENAI_BASE_URL, default https://api.openai.com
-	OpenAIRealtimeWSURL string // OPENAI_REALTIME_WS_URL, default wss://api.openai.com/v1/realtime
-	RealtimeModel       string // REALTIME_MODEL, default gpt-realtime-2.1
-	Voice               string // REALTIME_VOICE, default marin
+	OpenAILiveWSURL     string // OPENAI_LIVE_WS_URL, the sideband base before /{session_id}/attach
+	LiveModel           string // LIVE_MODEL, default gpt-live-1.1
+	Voice               string // LIVE_VOICE, default marin
+	ReasoningModel      string // REASONING_MODEL, shared by Live delegation and debriefs
+	OpenAIRealtimeWSURL string // OPENAI_REALTIME_WS_URL, for cached audio synthesis only
 	TTSModel            string // TTS_MODEL, default gpt-realtime-2.1-mini
 	TTSVoice            string // TTS_VOICE, default alloy
-	SummaryModel        string // SUMMARY_MODEL, default gpt-5.5 (swap for a cheaper variant if available)
-	TranscribeModel     string // TRANSCRIBE_MODEL, default gpt-realtime-whisper (named throughout docs/vendor)
 	SafetyID            string // SAFETY_IDENTIFIER, sent as OpenAI-Safety-Identifier (single user, static)
 
 	// --- hermes ---
@@ -55,8 +55,8 @@ type Config struct {
 
 	// --- session lifecycle timer ladder ---
 	QuietAfter time.Duration // QUIET_AFTER, default 30s: model goes silent-listening
-	ParkAfter  time.Duration // PARK_AFTER, default 10m: tear down the realtime call
-	RolloverAt time.Duration // ROLLOVER_AT, default 57m: park+resume before the 60m hard cap
+	ParkAfter  time.Duration // PARK_AFTER, default 10m: tear down the Live session
+	RolloverAt time.Duration // ROLLOVER_AT, default 57m: park and resume a long-running session
 
 	// --- dispatch ---
 	FakeJobSeconds int // FAKE_JOB_SECONDS, default 90: stub worker duration when HERMES_BASE_URL is empty
@@ -168,7 +168,7 @@ func validateProviderURL(name, raw string, websocket bool) error {
 	return fmt.Errorf("%s must use %s, except %s is allowed for an explicit loopback host", name, secure, insecure)
 }
 
-func realtimeURL(base string) string {
+func providerWSURL(base, path string) string {
 	u, err := url.Parse(base)
 	if err != nil {
 		return ""
@@ -179,7 +179,7 @@ func realtimeURL(base string) string {
 	case "http":
 		u.Scheme = "ws"
 	}
-	u.Path = strings.TrimRight(u.Path, "/") + "/v1/realtime"
+	u.Path = strings.TrimRight(u.Path, "/") + path
 	u.RawQuery = ""
 	u.Fragment = ""
 	return u.String()
@@ -242,13 +242,13 @@ func Load() (*Config, error) {
 		OpenAIKey:           os.Getenv("OPENAI_API_KEY"),
 		DatabaseURL:         os.Getenv("DATABASE_URL"),
 		OpenAIBaseURL:       strings.TrimRight(getenv("OPENAI_BASE_URL", "https://api.openai.com"), "/"),
+		OpenAILiveWSURL:     strings.TrimSpace(os.Getenv("OPENAI_LIVE_WS_URL")),
+		LiveModel:           getenv("LIVE_MODEL", "gpt-live-1.1"),
+		Voice:               getenv("LIVE_VOICE", "marin"),
+		ReasoningModel:      getenv("REASONING_MODEL", "gpt-6.3-astra"),
 		OpenAIRealtimeWSURL: strings.TrimSpace(os.Getenv("OPENAI_REALTIME_WS_URL")),
-		RealtimeModel:       getenv("REALTIME_MODEL", "gpt-realtime-2.1"),
-		Voice:               getenv("REALTIME_VOICE", "marin"),
 		TTSModel:            getenv("TTS_MODEL", "gpt-realtime-2.1-mini"),
 		TTSVoice:            getenv("TTS_VOICE", "alloy"),
-		SummaryModel:        getenv("SUMMARY_MODEL", "gpt-5.5"),
-		TranscribeModel:     getenv("TRANSCRIBE_MODEL", "gpt-realtime-whisper"),
 		SafetyID:            getenv("SAFETY_IDENTIFIER", "thornhill-admin"),
 		HermesBaseURL:       strings.TrimRight(strings.TrimSpace(os.Getenv("HERMES_BASE_URL")), "/"),
 		HermesAPIKey:        os.Getenv("HERMES_API_KEY"),
@@ -285,14 +285,25 @@ func Load() (*Config, error) {
 	if c.DailyBudgetUSD, err = getfloat("DAILY_BUDGET_USD", 25); err != nil {
 		return nil, err
 	}
-	if c.OpenAIRealtimeWSURL == "" {
-		c.OpenAIRealtimeWSURL = realtimeURL(c.OpenAIBaseURL)
-	}
 	if err = validateDatabasePassword(); err != nil {
 		return nil, err
 	}
 	if err = validateProviderURL("OPENAI_BASE_URL", c.OpenAIBaseURL, false); err != nil {
 		return nil, err
+	}
+	if c.OpenAILiveWSURL == "" {
+		c.OpenAILiveWSURL = providerWSURL(c.OpenAIBaseURL, "/v1/live/sessions")
+	}
+	if err = validateProviderURL("OPENAI_LIVE_WS_URL", c.OpenAILiveWSURL, true); err != nil {
+		return nil, err
+	}
+	// Live appends a session-specific path to this base.
+	if strings.ContainsAny(c.OpenAILiveWSURL, "?#") {
+		return nil, fmt.Errorf("OPENAI_LIVE_WS_URL must not contain a query or fragment")
+	}
+	c.OpenAILiveWSURL = strings.TrimRight(c.OpenAILiveWSURL, "/")
+	if c.OpenAIRealtimeWSURL == "" {
+		c.OpenAIRealtimeWSURL = providerWSURL(c.OpenAIBaseURL, "/v1/realtime")
 	}
 	if err = validateProviderURL("OPENAI_REALTIME_WS_URL", c.OpenAIRealtimeWSURL, true); err != nil {
 		return nil, err

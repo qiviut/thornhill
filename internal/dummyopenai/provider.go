@@ -1,12 +1,11 @@
 // Package dummyopenai implements a deterministic, non-AI subset of the
-// OpenAI HTTP and Realtime sideband contracts used by Thornhill. It is a
+// OpenAI Live, Realtime speech, and HTTP contracts used by Thornhill. It is a
 // disposable conformance provider for tests; it never executes model output.
 package dummyopenai
 
 import (
 	"context"
 	"crypto/rand"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -20,20 +19,21 @@ import (
 )
 
 type Provider struct {
-	Token string
-	mu    sync.Mutex
-	calls map[string]struct{}
+	Token    string
+	mu       sync.Mutex
+	sessions map[string]string // Live session ID to model
 }
 
 func New(token string) *Provider {
-	return &Provider{Token: token, calls: make(map[string]struct{})}
+	return &Provider{Token: token, sessions: make(map[string]string)}
 }
 
 func (p *Provider) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", p.health)
-	mux.HandleFunc("POST /v1/realtime/calls", p.createCall)
-	mux.HandleFunc("GET /v1/realtime", p.sideband)
+	mux.HandleFunc("POST /v1/live/sessions", p.createSession)
+	mux.HandleFunc("GET /v1/live/sessions/{id}/attach", p.sideband)
+	mux.HandleFunc("GET /v1/realtime", p.realtimeSpeech)
 	mux.HandleFunc("POST /v1/audio/speech", p.speech)
 	mux.HandleFunc("POST /v1/chat/completions", p.chat)
 	return p.auth(mux)
@@ -54,53 +54,47 @@ func (p *Provider) health(w http.ResponseWriter, _ *http.Request) {
 	_, _ = io.WriteString(w, `{"status":"ok","provider":"dummy-openai"}`)
 }
 
-func randomID(prefix string) (string, error) {
-	var raw [16]byte
-	if _, err := rand.Read(raw[:]); err != nil {
-		return "", err
+func (p *Provider) createSession(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Session struct {
+			Model      string `json:"model"`
+			Delegation struct {
+				Type      string `json:"type"`
+				Responses struct {
+					Model string `json:"model"`
+				} `json:"responses"`
+			} `json:"delegation"`
+		} `json:"session"`
+		Transport struct {
+			Type string `json:"type"`
+			SDP  string `json:"sdp"`
+		} `json:"transport"`
 	}
-	return prefix + hex.EncodeToString(raw[:]), nil
-}
-
-func (p *Provider) createCall(w http.ResponseWriter, r *http.Request) {
-	if err := r.ParseMultipartForm(1 << 20); err != nil {
-		http.Error(w, "invalid multipart body", http.StatusBadRequest)
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil ||
+		req.Session.Model == "" || req.Session.Delegation.Type != "responses" || req.Session.Delegation.Responses.Model == "" ||
+		req.Transport.Type != "webrtc" || !strings.HasPrefix(req.Transport.SDP, "v=0") {
+		http.Error(w, "expected Live WebRTC offer with Responses delegation", http.StatusBadRequest)
 		return
 	}
-	if strings.TrimSpace(r.FormValue("sdp")) == "" {
-		http.Error(w, "missing sdp", http.StatusBadRequest)
-		return
-	}
-	var session map[string]any
-	if err := json.Unmarshal([]byte(r.FormValue("session")), &session); err != nil {
-		http.Error(w, "invalid session json", http.StatusBadRequest)
-		return
-	}
-	callID, err := randomID("rtc_dummy_")
-	if err != nil {
-		http.Error(w, "random id", http.StatusInternalServerError)
-		return
-	}
+	id := "live_dummy_" + rand.Text()
 	p.mu.Lock()
-	p.calls[callID] = struct{}{}
+	p.sessions[id] = req.Session.Model
 	p.mu.Unlock()
-	w.Header().Set("Location", "/v1/realtime/calls/"+callID)
-	w.Header().Set("Content-Type", "application/sdp")
+	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusCreated)
-	_, _ = io.WriteString(w, "v=0\r\ns=dummy-openai\r\n")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"session":   map[string]string{"id": id},
+		"transport": map[string]string{"type": "webrtc", "sdp": "v=0\r\ns=dummy-openai\r\n"},
+	})
 }
 
 func (p *Provider) sideband(w http.ResponseWriter, r *http.Request) {
-	if r.URL.Query().Get("model") != "" && r.URL.Query().Get("call_id") == "" {
-		p.realtimeSpeech(w, r)
-		return
-	}
-	callID := r.URL.Query().Get("call_id")
+	id := r.PathValue("id")
 	p.mu.Lock()
-	_, ok := p.calls[callID]
+	model, ok := p.sessions[id]
 	p.mu.Unlock()
 	if !ok {
-		http.Error(w, "unknown call_id", http.StatusNotFound)
+		http.Error(w, "unknown Live session", http.StatusNotFound)
 		return
 	}
 	conn, err := websocket.Accept(w, r, nil)
@@ -109,71 +103,130 @@ func (p *Provider) sideband(w http.ResponseWriter, r *http.Request) {
 	}
 	defer conn.Close(websocket.StatusNormalClosure, "done")
 	ctx := r.Context()
-	if err := writeJSON(ctx, conn, map[string]any{"type": "session.created", "session": map[string]any{"id": callID}}); err != nil {
-		return
-	}
+	// Attaching does not create a session or produce a readiness event.
+	var pendingInput bool
 	for {
 		_, raw, err := conn.Read(ctx)
 		if err != nil {
 			return
 		}
-		var head struct {
-			Type     string `json:"type"`
-			EventID  string `json:"event_id"`
-			Response struct {
-				Metadata map[string]string `json:"metadata"`
-			} `json:"response"`
+		var cmd struct {
+			Type         string          `json:"type"`
+			EventID      string          `json:"event_id"`
+			Content      string          `json:"content"`
+			DelegationID json.RawMessage `json:"delegation_id"`
+			Item         struct {
+				Type    string `json:"type"`
+				Role    string `json:"role"`
+				Content []struct {
+					Type string `json:"type"`
+					Text string `json:"text"`
+				} `json:"content"`
+			} `json:"item"`
 		}
-		if json.Unmarshal(raw, &head) != nil {
-			_ = writeJSON(ctx, conn, map[string]any{"type": "error", "error": map[string]string{"type": "invalid_request_error", "code": "invalid_json", "message": "invalid JSON"}})
+		reject := func(code, message string) error {
+			return writeJSON(ctx, conn, map[string]any{
+				"type": "error", "event_id": "evt_" + rand.Text(),
+				"error": map[string]string{
+					"type": "invalid_request_error", "code": code, "message": message, "client_event_id": cmd.EventID,
+				},
+			})
+		}
+		if json.Unmarshal(raw, &cmd) != nil {
+			if reject("invalid_json", "invalid command") != nil {
+				return
+			}
 			continue
 		}
-		switch head.Type {
-		case "session.update":
-			_ = writeJSON(ctx, conn, map[string]any{"type": "session.updated", "session": map[string]any{"id": callID}})
+		switch cmd.Type {
+		case "session.commentary.append", "session.thinking.append":
+			if string(cmd.DelegationID) != "null" || strings.TrimSpace(cmd.Content) == "" {
+				err = reject("invalid_context", "expected content and a null delegation_id")
+				break
+			}
+			err = writeJSON(ctx, conn, map[string]any{
+				"type": cmd.Type + "ed", "event_id": "evt_" + rand.Text(), "client_event_id": cmd.EventID,
+				"start_ms": 0, "end_ms": 0,
+			})
+		case "response.item.create":
+			parts := cmd.Item.Content
+			if cmd.Item.Type != "message" || cmd.Item.Role != "user" ||
+				len(parts) != 1 || parts[0].Type != "input_text" || strings.TrimSpace(parts[0].Text) == "" {
+				err = reject("invalid_item", "expected a typed user message")
+				break
+			}
+			// Queuing an item alone must not start a response.
+			pendingInput = true
 		case "response.create":
-			if head.EventID == "" {
-				_ = writeJSON(ctx, conn, map[string]any{
-					"type": "error",
-					"error": map[string]string{
-						"type":    "invalid_request_error",
-						"code":    "missing_event_id",
-						"message": "response.create requires event_id",
-					},
-				})
-				continue
+			if !pendingInput {
+				err = reject("missing_item", "expected typed input before response.create")
+				break
 			}
-			responseID, idErr := randomID("resp_dummy_")
-			if idErr != nil {
-				return
-			}
-			response := map[string]any{"id": responseID, "metadata": head.Response.Metadata}
-			if writeJSON(ctx, conn, map[string]any{"type": "response.created", "response": response}) != nil {
-				return
-			}
-			if writeJSON(ctx, conn, map[string]any{"type": "output_audio_buffer.started", "response_id": responseID}) != nil {
-				return
-			}
-			if writeJSON(ctx, conn, map[string]any{"type": "response.output_audio_transcript.done", "transcript": "deterministic dummy response"}) != nil {
-				return
-			}
-			response["status"] = "completed"
-			response["usage"] = map[string]int{"input_tokens": 1, "output_tokens": 1}
-			if writeJSON(ctx, conn, map[string]any{"type": "response.done", "response": response}) != nil {
-				return
-			}
-			_ = writeJSON(ctx, conn, map[string]any{"type": "output_audio_buffer.stopped", "response_id": responseID})
-		case "response.cancel":
-			_ = writeJSON(ctx, conn, map[string]any{"type": "response.done", "response": map[string]any{"status": "cancelled"}})
-		case "conversation.item.create":
-			// Accepted deliberately. A response is emitted only after response.create.
+			pendingInput = false
+			err = sendResponse(ctx, conn, cmd.EventID)
+		case "session.close":
+			p.mu.Lock()
+			delete(p.sessions, id)
+			p.mu.Unlock()
+			_ = writeJSON(ctx, conn, map[string]any{
+				"type": "session.closed", "event_id": "evt_" + rand.Text(), "client_event_id": cmd.EventID,
+				"reason": "close_requested", "session": map[string]string{"id": id, "model": model},
+				"usage": map[string]int{"seconds": 1, "active_seconds": 1, "paused_seconds": 0},
+			})
+			return
 		default:
-			_ = writeJSON(ctx, conn, map[string]any{"type": "error", "error": map[string]string{"type": "invalid_request_error", "code": "unsupported_event", "message": "unsupported event type"}})
+			err = reject("unsupported_event", "unsupported event type")
+		}
+		if err != nil {
+			return
 		}
 	}
 }
 
+func sendResponse(ctx context.Context, conn *websocket.Conn, clientEventID string) error {
+	delegationID := "del_" + rand.Text()
+	responseID := "resp_dummy_" + rand.Text()
+	// Live forwards lifecycle snapshots with an empty output array. Speech
+	// transcripts arrive separately and have no corresponding "done" event.
+	lifecycle := func(kind, status string, seq int) map[string]any {
+		response := map[string]any{
+			"id": responseID, "status": status, "output": []any{}, "tools": []any{}, "instructions": nil,
+		}
+		if status == "completed" {
+			response["usage"] = map[string]int{"input_tokens": 1, "output_tokens": 1, "total_tokens": 2}
+		}
+		return map[string]any{
+			"type": "response.event", "delegation_id": delegationID,
+			"event": map[string]any{"type": kind, "sequence_number": seq, "response": response},
+		}
+	}
+	for _, event := range []map[string]any{
+		{
+			"type": "session.delegation.created", "offset_ms": 0,
+			"delegation": map[string]string{
+				"type": "delegation", "id": delegationID, "target": "responses", "response_id": responseID,
+			},
+		},
+		lifecycle("response.created", "in_progress", 0),
+		lifecycle("response.completed", "completed", 1),
+		{"type": "session.output_transcript.delta", "delta": "deterministic dummy response", "start_ms": 0, "end_ms": 1000},
+	} {
+		event["event_id"] = "evt_" + rand.Text()
+		if clientEventID != "" {
+			event["client_event_id"] = clientEventID
+		}
+		if err := writeJSON(ctx, conn, event); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (p *Provider) realtimeSpeech(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Query().Get("model") == "" || r.URL.Query().Has("call_id") {
+		http.Error(w, "expected speech model", http.StatusBadRequest)
+		return
+	}
 	conn, err := websocket.Accept(w, r, nil)
 	if err != nil {
 		return
@@ -275,21 +328,28 @@ func (p *Provider) chat(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func ParseEndpoint(line string) (baseURL, realtimeWSURL string, err error) {
-	var endpoint struct {
-		BaseURL       string `json:"base_url"`
-		RealtimeWSURL string `json:"realtime_ws_url"`
+type Endpoint struct {
+	BaseURL       string `json:"base_url"`
+	LiveWSURL     string `json:"live_ws_url"`
+	RealtimeWSURL string `json:"realtime_ws_url"`
+}
+
+func ParseEndpoint(line string) (Endpoint, error) {
+	var ep Endpoint
+	if json.Unmarshal([]byte(line), &ep) != nil || ep.BaseURL == "" || ep.LiveWSURL == "" || ep.RealtimeWSURL == "" {
+		return Endpoint{}, errors.New("invalid dummy provider endpoint line")
 	}
-	if json.Unmarshal([]byte(line), &endpoint) != nil || endpoint.BaseURL == "" || endpoint.RealtimeWSURL == "" {
-		return "", "", errors.New("invalid dummy provider endpoint line")
-	}
-	return endpoint.BaseURL, endpoint.RealtimeWSURL, nil
+	return ep, nil
 }
 
 func EndpointJSON(baseURL string) ([]byte, error) {
-	wsURL := "ws" + strings.TrimPrefix(baseURL, "http") + "/v1/realtime"
 	if !strings.HasPrefix(baseURL, "http://") && !strings.HasPrefix(baseURL, "https://") {
 		return nil, fmt.Errorf("unsupported base URL %q", baseURL)
 	}
-	return json.Marshal(map[string]string{"base_url": baseURL, "realtime_ws_url": wsURL})
+	wsURL := "ws" + strings.TrimPrefix(baseURL, "http")
+	return json.Marshal(Endpoint{
+		BaseURL:       baseURL,
+		LiveWSURL:     wsURL + "/v1/live/sessions",
+		RealtimeWSURL: wsURL + "/v1/realtime",
+	})
 }

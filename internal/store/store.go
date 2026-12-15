@@ -181,7 +181,7 @@ type Job struct {
 
 // Attention is a durable operator-attention obligation created in the same
 // transaction as a noteworthy job transition. A voice call leases rows and
-// acknowledges them only after completed output audio.
+// acknowledges them only when the operator marks the displayed batch as read.
 type Attention struct {
 	ID         int64
 	JobID      string
@@ -814,6 +814,8 @@ func (s *Store) ReleaseAttentionClaim(ctx context.Context, token string) error {
 	return err
 }
 
+// MarkAttentionSpoken keeps the historical spoken_at column as the receipt
+// timestamp. A Live transcript or generated audio never acknowledges a row.
 func (s *Store) MarkAttentionSpoken(ctx context.Context, token string, ids []int64) (int64, error) {
 	if token == "" || len(ids) == 0 {
 		return 0, nil

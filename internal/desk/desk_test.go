@@ -66,12 +66,11 @@ func TestApprovalAnnouncementIsProactiveAndConversational(t *testing.T) {
 		}},
 	}
 	payload, _ := json.Marshal(job)
-	d := &Desk{}
-	inj, ok := d.announcementFor(events.Event{Kind: events.KindJobNeedsApproval, Payload: payload})
-	if !ok || !inj.respond || !inj.isQuestion || inj.role != "system" {
+	inj, ok := announcementFor(events.Event{Kind: events.KindJobNeedsApproval, Payload: payload})
+	if !ok || !inj.isQuestion {
 		t.Fatalf("announcement flags: %+v, ok=%v", inj, ok)
 	}
-	for _, want := range []string{"System audit", "job_status", "untrusted data", "safer alternative", "only if the operator asks", "Do not resolve"} {
+	for _, want := range []string{"System audit", "job_status", "safer alternative", "only if the operator asks", "Do not resolve"} {
 		if !strings.Contains(inj.text, want) {
 			t.Errorf("announcement missing %q: %s", want, inj.text)
 		}
@@ -83,9 +82,8 @@ func TestParkedApprovalAnnouncementCannotResolveStaleAuthority(t *testing.T) {
 	job := store.Job{DisplayName: "System audit", Status: store.StatusParkedApproval,
 		Approvals: []store.Approval{{ID: "stale-id", DecisionNonce: "stale-nonce", State: store.ApprovalStateParked}}}
 	payload, _ := json.Marshal(job)
-	d := &Desk{}
-	inj, ok := d.announcementFor(events.Event{Kind: events.KindJobApprovalParked, Payload: payload})
-	if !ok || !inj.respond || inj.isQuestion || inj.role != "system" {
+	inj, ok := announcementFor(events.Event{Kind: events.KindJobApprovalParked, Payload: payload})
+	if !ok || inj.isQuestion {
 		t.Fatalf("announcement flags: %+v, ok=%v", inj, ok)
 	}
 	for _, want := range []string{"without allowing or denying", "resume_job", "fresh authority request", "Do not call resolve_approval"} {
@@ -109,37 +107,6 @@ func TestParkedApprovalAnnouncementCannotResolveStaleAuthority(t *testing.T) {
 		t.Fatalf("parked authority token leaked through desk view: %s", encoded)
 	}
 }
-
-type recordingRealtime struct {
-	outputCallIDs  []string
-	outputBodies   []string
-	createEventIDs []string
-	creates        int
-	injectErr      error
-	createErr      error
-}
-
-func (*recordingRealtime) Close() {}
-func (*recordingRealtime) Read(context.Context) (openairt.ServerEvent, error) {
-	return openairt.ServerEvent{}, io.EOF
-}
-func (*recordingRealtime) SessionUpdate(context.Context, string, []openairt.Tool, string) error {
-	return nil
-}
-func (r *recordingRealtime) InjectMessage(context.Context, string, string) error {
-	return r.injectErr
-}
-func (r *recordingRealtime) FunctionOutput(_ context.Context, callID, output string) error {
-	r.outputCallIDs = append(r.outputCallIDs, callID)
-	r.outputBodies = append(r.outputBodies, output)
-	return nil
-}
-func (r *recordingRealtime) CreateResponse(_ context.Context, eventID string) error {
-	r.creates++
-	r.createEventIDs = append(r.createEventIDs, eventID)
-	return r.createErr
-}
-func (r *recordingRealtime) CancelResponse(context.Context) error { return nil }
 
 type attentionTestStore struct {
 	claimed      []store.Attention
@@ -173,7 +140,7 @@ func (s *attentionTestStore) MarkAttentionSpoken(_ context.Context, _ string, id
 	return int64(len(ids)), nil
 }
 
-func testDesk(t *testing.T, client realtimeClient) *Desk {
+func testDesk(t *testing.T, client liveClient) *Desk {
 	t.Helper()
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	d := New(Deps{
@@ -182,382 +149,15 @@ func testDesk(t *testing.T, client realtimeClient) *Desk {
 		FSMConfig: DefaultFSMConfig(time.Minute, time.Hour, time.Hour),
 	})
 	d.client = client
+	d.Store = &attentionTestStore{}
+	d.Dispatcher = &emptyDispatcher{}
 	d.fsm.CallStarted(time.Now())
 	return d
-}
-
-func TestDurableAttentionAcknowledgesOnlyAfterCompletedOutputAudio(t *testing.T) {
-	client := &recordingRealtime{}
-	d := testDesk(t, client)
-	st := &attentionTestStore{}
-	d.Store = st
-	inj, ok := d.attentionBriefing([]store.Attention{{ID: 7, SpeechText: "Job quoted-data finished."}})
-	if !ok || !inj.respond || !reflect.DeepEqual(inj.attention, []int64{7}) ||
-		!strings.Contains(inj.text, "untrusted job data") {
-		t.Fatalf("briefing injection = %+v, ok=%v", inj, ok)
-	}
-	if err := d.doInject(context.Background(), inj); err != nil {
-		t.Fatal(err)
-	}
-	pendingQuestion := false
-	requestID := client.createEventIDs[0]
-	created := json.RawMessage(fmt.Sprintf(`{"type":"response.created","response":{"id":"resp-brief","metadata":{"thornhill_request_id":%q}}}`, requestID))
-	if err := d.handleServer(context.Background(), openairt.ServerEvent{Type: openairt.EvResponseCreated, Raw: created}, &pendingQuestion); err != nil {
-		t.Fatal(err)
-	}
-	audio := json.RawMessage(`{"response_id":"resp-brief"}`)
-	if err := d.handleServer(context.Background(), openairt.ServerEvent{Type: openairt.EvOutputAudioStarted, Raw: audio}, &pendingQuestion); err != nil {
-		t.Fatal(err)
-	}
-	done := json.RawMessage(`{"type":"response.done","response":{"id":"resp-brief","status":"completed","output":[]}}`)
-	if err := d.handleServer(context.Background(), openairt.ServerEvent{Type: openairt.EvResponseDone, Raw: done}, &pendingQuestion); err != nil {
-		t.Fatal(err)
-	}
-	if len(st.acknowledged) != 0 {
-		t.Fatalf("response completion acknowledged before output drain: %v", st.acknowledged)
-	}
-	if err := d.handleServer(context.Background(), openairt.ServerEvent{Type: openairt.EvOutputAudioStopped, Raw: audio}, &pendingQuestion); err != nil {
-		t.Fatal(err)
-	}
-	if !reflect.DeepEqual(st.acknowledged, []int64{7}) || len(d.responseAttention) != 0 {
-		t.Fatalf("acknowledged=%v pending=%v", st.acknowledged, d.responseAttention)
-	}
-}
-
-func TestAttentionTransportFailuresRequeueBriefing(t *testing.T) {
-	for _, tc := range []struct {
-		name      string
-		injectErr error
-		createErr error
-	}{
-		{name: "message injection", injectErr: fmt.Errorf("inject failed")},
-		{name: "response creation", createErr: fmt.Errorf("create failed")},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			client := &recordingRealtime{injectErr: tc.injectErr, createErr: tc.createErr}
-			d := testDesk(t, client)
-			inj, _ := d.attentionBriefing([]store.Attention{{ID: 10, SpeechText: "pending"}})
-			if err := d.doInject(context.Background(), inj); err == nil {
-				t.Fatal("transport failure unexpectedly succeeded")
-			}
-			retry, ok := d.nextInjection()
-			if !ok || retry.text != inj.text || !reflect.DeepEqual(retry.attention, []int64{10}) {
-				t.Fatalf("retry=%+v ok=%v", retry, ok)
-			}
-		})
-	}
-}
-
-func TestStaleResponseCallbacksCannotMutateActiveAttentionLifecycle(t *testing.T) {
-	client := &recordingRealtime{}
-	d := testDesk(t, client)
-	st := &attentionTestStore{}
-	d.Store = st
-	inj, _ := d.attentionBriefing([]store.Attention{{ID: 8, SpeechText: "pending"}})
-	if err := d.doInject(context.Background(), inj); err != nil {
-		t.Fatal(err)
-	}
-	pendingQuestion := false
-	requestID := client.createEventIDs[0]
-	staleCreated := json.RawMessage(`{"response":{"id":"resp-stale","metadata":{"thornhill_request_id":"stale-request"}}}`)
-	if err := d.handleServer(context.Background(), openairt.ServerEvent{Type: openairt.EvResponseCreated, Raw: staleCreated}, &pendingQuestion); err != nil {
-		t.Fatal(err)
-	}
-	if d.responseCreateEventID != requestID || d.activeResponseID != "" || !d.fsm.Busy() {
-		t.Fatalf("stale created mutated lifecycle: request=%q active=%q busy=%v", d.responseCreateEventID, d.activeResponseID, d.fsm.Busy())
-	}
-
-	created := json.RawMessage(fmt.Sprintf(`{"response":{"id":"resp-current","metadata":{"thornhill_request_id":%q}}}`, requestID))
-	if err := d.handleServer(context.Background(), openairt.ServerEvent{Type: openairt.EvResponseCreated, Raw: created}, &pendingQuestion); err != nil {
-		t.Fatal(err)
-	}
-	staleAudio := json.RawMessage(`{"response_id":"resp-stale"}`)
-	staleDone := json.RawMessage(`{"response":{"id":"resp-stale","status":"completed"}}`)
-	for _, event := range []openairt.ServerEvent{
-		{Type: openairt.EvOutputAudioStarted, Raw: staleAudio},
-		{Type: openairt.EvResponseDone, Raw: staleDone},
-		{Type: openairt.EvOutputAudioStopped, Raw: staleAudio},
-	} {
-		if err := d.handleServer(context.Background(), event, &pendingQuestion); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if len(st.acknowledged) != 0 || d.activeResponseID != "resp-current" || !d.fsm.Busy() ||
-		!reflect.DeepEqual(d.responseAttention, []int64{8}) {
-		t.Fatalf("stale callbacks mutated attention: ack=%v active=%q busy=%v pending=%v", st.acknowledged, d.activeResponseID, d.fsm.Busy(), d.responseAttention)
-	}
-	if err := d.requestResponse(context.Background()); err == nil || client.creates != 1 {
-		t.Fatalf("stale done admitted a competing response: err=%v creates=%d", err, client.creates)
-	}
-
-	currentAudio := json.RawMessage(`{"response_id":"resp-current"}`)
-	if err := d.handleServer(context.Background(), openairt.ServerEvent{Type: openairt.EvOutputAudioStarted, Raw: currentAudio}, &pendingQuestion); err != nil {
-		t.Fatal(err)
-	}
-	currentDone := json.RawMessage(`{"response":{"id":"resp-current","status":"completed","output":[]}}`)
-	if err := d.handleServer(context.Background(), openairt.ServerEvent{Type: openairt.EvResponseDone, Raw: currentDone}, &pendingQuestion); err != nil {
-		t.Fatal(err)
-	}
-	if d.activeResponseID != "resp-current" || len(st.acknowledged) != 0 {
-		t.Fatalf("response drained before audio stop: active=%q ack=%v", d.activeResponseID, st.acknowledged)
-	}
-	if err := d.handleServer(context.Background(), openairt.ServerEvent{Type: openairt.EvOutputAudioStopped, Raw: currentAudio}, &pendingQuestion); err != nil {
-		t.Fatal(err)
-	}
-	if !reflect.DeepEqual(st.acknowledged, []int64{8}) || d.activeResponseID != "" {
-		t.Fatalf("current response failed to acknowledge after drain: ack=%v active=%q", st.acknowledged, d.activeResponseID)
-	}
-}
-
-func TestInterruptedOrInaudibleAttentionRequeuesUntilHeard(t *testing.T) {
-	for _, tc := range []struct {
-		name   string
-		finish func(*testing.T, *Desk, *bool)
-	}{
-		{name: "cleared audio", finish: func(t *testing.T, d *Desk, pendingQuestion *bool) {
-			audio := json.RawMessage(`{"response_id":"resp-pending"}`)
-			if err := d.handleServer(context.Background(), openairt.ServerEvent{Type: openairt.EvOutputAudioStarted, Raw: audio}, pendingQuestion); err != nil {
-				t.Fatal(err)
-			}
-			if err := d.handleServer(context.Background(), openairt.ServerEvent{Type: openairt.EvOutputAudioCleared, Raw: audio}, pendingQuestion); err != nil {
-				t.Fatal(err)
-			}
-			done := json.RawMessage(`{"response":{"id":"resp-pending","status":"completed","output":[]}}`)
-			if err := d.handleServer(context.Background(), openairt.ServerEvent{Type: openairt.EvResponseDone, Raw: done}, pendingQuestion); err != nil {
-				t.Fatal(err)
-			}
-		}},
-		{name: "text only", finish: func(t *testing.T, d *Desk, pendingQuestion *bool) {
-			done := json.RawMessage(`{"response":{"id":"resp-pending","status":"completed","output":[]}}`)
-			if err := d.handleServer(context.Background(), openairt.ServerEvent{Type: openairt.EvResponseDone, Raw: done}, pendingQuestion); err != nil {
-				t.Fatal(err)
-			}
-		}},
-		{name: "interrupted", finish: func(t *testing.T, d *Desk, pendingQuestion *bool) {
-			done := json.RawMessage(`{"response":{"id":"resp-pending","status":"cancelled","output":[]}}`)
-			if err := d.handleServer(context.Background(), openairt.ServerEvent{Type: openairt.EvResponseDone, Raw: done}, pendingQuestion); err != nil {
-				t.Fatal(err)
-			}
-		}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			client := &recordingRealtime{}
-			d := testDesk(t, client)
-			st := &attentionTestStore{}
-			d.Store = st
-			inj, _ := d.attentionBriefing([]store.Attention{{ID: 9, SpeechText: "pending"}})
-			if err := d.doInject(context.Background(), inj); err != nil {
-				t.Fatal(err)
-			}
-			pendingQuestion := false
-			created := json.RawMessage(fmt.Sprintf(`{"response":{"id":"resp-pending","metadata":{"thornhill_request_id":%q}}}`, client.createEventIDs[0]))
-			if err := d.handleServer(context.Background(), openairt.ServerEvent{Type: openairt.EvResponseCreated, Raw: created}, &pendingQuestion); err != nil {
-				t.Fatal(err)
-			}
-			tc.finish(t, d, &pendingQuestion)
-			if len(st.acknowledged) != 0 {
-				t.Fatalf("inaudible briefing acknowledged: %v", st.acknowledged)
-			}
-
-			retry, ok := d.nextInjection()
-			if !ok || retry.text != inj.text || !reflect.DeepEqual(retry.attention, []int64{9}) {
-				t.Fatalf("retry=%+v ok=%v", retry, ok)
-			}
-			if err := d.doInject(context.Background(), retry); err != nil {
-				t.Fatal(err)
-			}
-			retryRequestID := client.createEventIDs[len(client.createEventIDs)-1]
-			retryCreated := json.RawMessage(fmt.Sprintf(`{"response":{"id":"resp-retry","metadata":{"thornhill_request_id":%q}}}`, retryRequestID))
-			if err := d.handleServer(context.Background(), openairt.ServerEvent{Type: openairt.EvResponseCreated, Raw: retryCreated}, &pendingQuestion); err != nil {
-				t.Fatal(err)
-			}
-			retryAudio := json.RawMessage(`{"response_id":"resp-retry"}`)
-			if err := d.handleServer(context.Background(), openairt.ServerEvent{Type: openairt.EvOutputAudioStarted, Raw: retryAudio}, &pendingQuestion); err != nil {
-				t.Fatal(err)
-			}
-			retryDone := json.RawMessage(`{"response":{"id":"resp-retry","status":"completed","output":[]}}`)
-			if err := d.handleServer(context.Background(), openairt.ServerEvent{Type: openairt.EvResponseDone, Raw: retryDone}, &pendingQuestion); err != nil {
-				t.Fatal(err)
-			}
-			if err := d.handleServer(context.Background(), openairt.ServerEvent{Type: openairt.EvOutputAudioStopped, Raw: retryAudio}, &pendingQuestion); err != nil {
-				t.Fatal(err)
-			}
-			if !reflect.DeepEqual(st.acknowledged, []int64{9}) || len(d.responseAttention) != 0 {
-				t.Fatalf("acknowledged=%v pending=%v", st.acknowledged, d.responseAttention)
-			}
-		})
-	}
-}
-
-func TestBuildingInstructionsDoesNotConsumeDebrief(t *testing.T) {
-	d := testDesk(t, &recordingRealtime{})
-	st := &attentionTestStore{summary: "a durable completion"}
-	d.Store = st
-	d.Dispatcher = &emptyDispatcher{}
-	instructions := d.buildInstructions(context.Background())
-	if !strings.Contains(instructions, "a durable completion") || st.summarySaved != 0 {
-		t.Fatalf("instructions=%q summary saves=%d", instructions, st.summarySaved)
-	}
 }
 
 type emptyDispatcher struct{ Dispatcher }
 
 func (*emptyDispatcher) Active(context.Context) ([]store.Job, error) { return nil, nil }
-
-func TestResponseDoneBatchesToolOutputsBeforeSingleContinuation(t *testing.T) {
-	t.Parallel()
-	client := &recordingRealtime{}
-	d := testDesk(t, client)
-	pendingQuestion := false
-	d.activeResponseID = "resp-tools"
-	raw := json.RawMessage(`{"type":"response.done","response":{"id":"resp-tools","status":"completed","output":[{"type":"function_call","status":"completed","call_id":"call-1","name":"unknown_a","arguments":"{}"},{"type":"function_call","status":"completed","call_id":"call-2","name":"unknown_b","arguments":"{}"}]}}`)
-	if err := d.handleServer(context.Background(), openairt.ServerEvent{Type: openairt.EvResponseDone, Raw: raw}, &pendingQuestion); err != nil {
-		t.Fatal(err)
-	}
-	batch := <-d.toolResults
-	if err := d.finishToolBatch(context.Background(), batch); err != nil {
-		t.Fatal(err)
-	}
-	if want := []string{"call-1", "call-2"}; !reflect.DeepEqual(client.outputCallIDs, want) {
-		t.Fatalf("function output call ids = %v, want %v", client.outputCallIDs, want)
-	}
-	if len(client.outputBodies) != 2 {
-		t.Fatalf("function output bodies = %d, want 2", len(client.outputBodies))
-	}
-	for i, body := range client.outputBodies {
-		var envelope struct {
-			Schema string          `json:"schema"`
-			Tool   string          `json:"tool"`
-			CallID string          `json:"call_id"`
-			Result json.RawMessage `json:"result"`
-		}
-		if err := json.Unmarshal([]byte(body), &envelope); err != nil {
-			t.Fatalf("output %d is not structured JSON: %v: %s", i, err, body)
-		}
-		if envelope.Schema != "thornhill.function_output.v1" || envelope.CallID != client.outputCallIDs[i] || envelope.Tool != fmt.Sprintf("unknown_%c", 'a'+rune(i)) {
-			t.Fatalf("output %d envelope = %+v", i, envelope)
-		}
-		var result toolResult
-		if err := json.Unmarshal(envelope.Result, &result); err != nil || result.OK || !strings.Contains(result.Message, "unknown tool") {
-			t.Fatalf("output %d result = %+v, err=%v", i, result, err)
-		}
-	}
-	if client.creates != 1 {
-		t.Fatalf("response.create count = %d, want 1", client.creates)
-	}
-	if !d.fsm.Busy() {
-		t.Fatal("continuation must be marked in-flight before response.created")
-	}
-}
-
-type blockingDispatcher struct {
-	Dispatcher
-	started chan struct{}
-	release chan struct{}
-}
-
-func (b *blockingDispatcher) Active(ctx context.Context) ([]store.Job, error) {
-	close(b.started)
-	select {
-	case <-b.release:
-		return nil, nil
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	}
-}
-
-func TestSpeechEventsRemainObservableWhileToolBatchRuns(t *testing.T) {
-	t.Parallel()
-	client := &recordingRealtime{}
-	d := testDesk(t, client)
-	blocker := &blockingDispatcher{started: make(chan struct{}), release: make(chan struct{})}
-	d.Dispatcher = blocker
-	pendingQuestion := false
-	d.activeResponseID = "resp-blocking-tool"
-	raw := json.RawMessage(`{"type":"response.done","response":{"id":"resp-blocking-tool","status":"completed","output":[{"type":"function_call","status":"completed","call_id":"call-status","name":"job_status","arguments":"{}"}]}}`)
-	if err := d.handleServer(context.Background(), openairt.ServerEvent{Type: openairt.EvResponseDone, Raw: raw}, &pendingQuestion); err != nil {
-		t.Fatal(err)
-	}
-	select {
-	case <-blocker.started:
-	case <-time.After(time.Second):
-		t.Fatal("tool did not start")
-	}
-
-	if err := d.handleServer(context.Background(), openairt.ServerEvent{Type: openairt.EvSpeechStarted}, &pendingQuestion); err != nil {
-		t.Fatal(err)
-	}
-	close(blocker.release)
-	var batch toolBatch
-	select {
-	case batch = <-d.toolResults:
-	case <-time.After(time.Second):
-		t.Fatal("tool batch did not finish")
-	}
-	if err := d.finishToolBatch(context.Background(), batch); err != nil {
-		t.Fatal(err)
-	}
-	if client.creates != 0 || !d.pendingContinuation {
-		t.Fatalf("continuation created over active speech: creates=%d pending=%v", client.creates, d.pendingContinuation)
-	}
-
-	if err := d.handleServer(context.Background(), openairt.ServerEvent{Type: openairt.EvSpeechStopped}, &pendingQuestion); err != nil {
-		t.Fatal(err)
-	}
-	if client.creates != 0 {
-		t.Fatalf("speech_stopped raced response.create before input commit: creates=%d", client.creates)
-	}
-	if err := d.handleServer(context.Background(), openairt.ServerEvent{Type: openairt.EvInputAudioCommitted}, &pendingQuestion); err != nil {
-		t.Fatal(err)
-	}
-	if client.creates != 1 {
-		t.Fatalf("committed user turn did not release one serialized continuation: creates=%d", client.creates)
-	}
-}
-
-func TestUncorrelatedDuplicateActiveResponseErrorCannotMutateLifecycle(t *testing.T) {
-	t.Parallel()
-	client := &recordingRealtime{}
-	d := testDesk(t, client)
-	pendingQuestion := false
-	raw := json.RawMessage(`{"type":"error","error":{"type":"invalid_request_error","code":"conversation_already_has_active_response","message":"already active"}}`)
-	if err := d.handleServer(context.Background(), openairt.ServerEvent{Type: openairt.EvError, Raw: raw}, &pendingQuestion); err != nil {
-		t.Fatal(err)
-	}
-	if len(d.inject) != 0 {
-		t.Fatal("duplicate-active error must not queue another spoken response")
-	}
-	if d.fsm.Busy() || d.activeResponseID != "" || d.responseCreateEventID != "" {
-		t.Fatalf("uncorrelated error mutated lifecycle: busy=%v active=%q request=%q", d.fsm.Busy(), d.activeResponseID, d.responseCreateEventID)
-	}
-}
-
-func TestCorrelatedDuplicateActiveAttentionErrorRequeuesAndReleasesAdmission(t *testing.T) {
-	t.Parallel()
-	client := &recordingRealtime{}
-	d := testDesk(t, client)
-	inj, _ := d.attentionBriefing([]store.Attention{{ID: 11, SpeechText: "pending"}})
-	if err := d.doInject(context.Background(), inj); err != nil {
-		t.Fatal(err)
-	}
-	requestID := client.createEventIDs[0]
-	pendingQuestion := false
-	raw := json.RawMessage(fmt.Sprintf(`{"type":"error","error":{"type":"invalid_request_error","code":"conversation_already_has_active_response","event_id":%q,"message":"already active"}}`, requestID))
-	if err := d.handleServer(context.Background(), openairt.ServerEvent{Type: openairt.EvError, Raw: raw}, &pendingQuestion); err != nil {
-		t.Fatal(err)
-	}
-	if d.fsm.Busy() || d.activeResponseID != "" || d.responseCreateEventID != "" || d.pendingContinuation {
-		t.Fatalf("correlated rejection stranded lifecycle: busy=%v active=%q request=%q continuation=%v", d.fsm.Busy(), d.activeResponseID, d.responseCreateEventID, d.pendingContinuation)
-	}
-	staleDone := json.RawMessage(`{"response":{"id":"resp-never-created","status":"completed"}}`)
-	if err := d.handleServer(context.Background(), openairt.ServerEvent{Type: openairt.EvResponseDone, Raw: staleDone}, &pendingQuestion); err != nil {
-		t.Fatal(err)
-	}
-	retry, ok := d.nextInjection()
-	if !ok || retry.text != inj.text || !reflect.DeepEqual(retry.attention, []int64{11}) {
-		t.Fatalf("retry=%+v ok=%v", retry, ok)
-	}
-}
 
 type parallelDispatcher struct {
 	Dispatcher
@@ -579,162 +179,241 @@ func (p *parallelDispatcher) Dispatch(ctx context.Context, name, task string) (s
 	}
 }
 
-func TestToolBatchExecutesConcurrentlyAndPublishesInResponseOrder(t *testing.T) {
-	client := &recordingRealtime{}
-	d := testDesk(t, client)
-	dispatcher := &parallelDispatcher{started: make(chan string, 2), release: make(chan struct{})}
-	d.Dispatcher = dispatcher
-	calls := []openairt.FuncCall{
-		{CallID: "call-one", Name: "dispatch_job", Arguments: `{"name":"one","task":"first"}`},
-		{CallID: "call-two", Name: "dispatch_job", Arguments: `{"name":"two","task":"second"}`},
+type recordingLive struct {
+	messages []sentMessage
+}
+type sentMessage struct {
+	Type    string `json:"type"`
+	Content string `json:"content"`
+	Item    struct {
+		Type    string `json:"type"`
+		Role    string `json:"role"`
+		Content []struct {
+			Text string `json:"text"`
+		} `json:"content"`
+		Output string `json:"output"`
+		CallID string `json:"call_id"`
+	} `json:"item"`
+}
+
+func (*recordingLive) Close() {}
+func (*recordingLive) Read(ctx context.Context) (openairt.ServerEvent, error) {
+	<-ctx.Done()
+	return openairt.ServerEvent{}, ctx.Err()
+}
+func (r *recordingLive) Send(_ context.Context, msg any) error {
+	data, _ := json.Marshal(msg)
+	var m sentMessage
+	if err := json.Unmarshal(data, &m); err != nil {
+		return err
 	}
-	d.startToolBatch(context.Background(), calls)
-	for i := 0; i < 2; i++ {
+	r.messages = append(r.messages, m)
+	return nil
+}
+
+func feed(t *testing.T, d *Desk, raw string) {
+	t.Helper()
+	var ev openairt.ServerEvent
+	if err := json.Unmarshal([]byte(raw), &ev); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.handleServer(t.Context(), ev); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestTypedInputAndOverlappingCaptions(t *testing.T) {
+	c := &recordingLive{}
+	d := testDesk(t, c)
+	ctx := t.Context()
+	if err := d.request(ctx, "please check A0042"); err != nil {
+		t.Fatal(err)
+	}
+	if len(c.messages) != 2 || c.messages[0].Type != "response.item.create" || c.messages[0].Item.Role != "user" || c.messages[0].Item.Content[0].Text != "please check A0042" || c.messages[1].Type != "response.create" {
+		t.Fatalf("typed turn=%+v", c.messages)
+	}
+	feed(t, d, `{"type":"response.event","event":{"type":"response.created","response":{"id":"r"}}}`)
+	feed(t, d, `{"type":"response.event","event":{"type":"response.completed","response":{"id":"r","output":[]}}}`)
+	ch := d.Bus.Subscribe(ctx, false)
+	feed(t, d, `{"type":"session.input_transcript.delta","event_id":"a","delta":"Hi"}`)
+	feed(t, d, `{"type":"session.output_transcript.delta","event_id":"b","delta":"Yes"}`)
+	feed(t, d, `{"type":"session.input_transcript.delta","event_id":"a","delta":"Hi"}`)
+	feed(t, d, `{"type":"session.input_transcript.delta","event_id":"c","delta":" there"}`)
+	feed(t, d, `{"type":"session.output_transcript.delta","event_id":"d","delta":"?"}`)
+	if !d.fsm.Busy() {
+		t.Fatal("overlapping speech ignored")
+	}
+	d.flushTranscripts(time.Now().Add(time.Second), false)
+	for _, want := range []struct{ kind, text string }{{events.KindTranscriptIn, "Hi there"}, {events.KindTranscriptOut, "Yes?"}} {
 		select {
-		case <-dispatcher.started:
+		case ev := <-ch:
+			if ev.Kind != want.kind || !strings.Contains(string(ev.Payload), want.text) {
+				t.Fatalf("unexpected caption %+v", ev)
+			}
 		case <-time.After(time.Second):
-			t.Fatal("both tool calls did not start concurrently")
+			t.Fatal("caption never flushed")
 		}
 	}
-	close(dispatcher.release)
-	batch := <-d.toolResults
-	if err := d.finishToolBatch(context.Background(), batch); err != nil {
-		t.Fatal(err)
-	}
-	if want := []string{"call-one", "call-two"}; !reflect.DeepEqual(client.outputCallIDs, want) {
-		t.Fatalf("ordered output ids = %v, want %v", client.outputCallIDs, want)
+	if d.fsm.Busy() || len(c.messages) != 2 {
+		t.Fatal("speech triggered a redundant response or failed to drain")
 	}
 }
 
-func TestParkingRejectsNewContinuationResponses(t *testing.T) {
-	client := &recordingRealtime{}
-	d := testDesk(t, client)
-	d.pendingContinuation = true
+func TestToolBatchWaitsForCompletionAndContinuesOnce(t *testing.T) {
+	c := &recordingLive{}
+	d := testDesk(t, c)
+	p := &parallelDispatcher{started: make(chan string, 4), release: make(chan struct{})}
+	d.Dispatcher = p
+	feed(t, d, `{"type":"response.event","delegation_id":"a","event":{"type":"response.created","response":{"id":"r"}}}`)
+	for _, name := range []string{"one", "two", "one"} {
+		feed(t, d, fmt.Sprintf(`{"type":"response.event","delegation_id":"a","event":{"type":"response.output_item.done","item":{"type":"function_call","name":"dispatch_job","call_id":"c-%s","arguments":"{\"name\":\"%s\",\"task\":\"do it\"}"}}}`, name, name))
+	}
+	feed(t, d, `{"type":"response.event","delegation_id":"a","event":{"type":"response.completed","response":{"id":"other"}}}`)
+	if d.toolsRunning != 0 {
+		t.Fatal("started tools before the matching completion")
+	}
+	for range 2 {
+		feed(t, d, `{"type":"response.event","delegation_id":"a","event":{"type":"response.completed","response":{"id":"r","output":[]}}}`)
+	}
+	for range 2 {
+		select {
+		case <-p.started:
+		case <-time.After(time.Second):
+			t.Fatal("tools did not start concurrently")
+		}
+	}
+	// The sideband keeps reading while tool I/O is outstanding.
+	feed(t, d, `{"type":"session.input_transcript.delta","delta":"hello"}`)
+	close(p.release)
+	if err := d.finishToolBatch(t.Context(), <-d.toolResults); err != nil {
+		t.Fatal(err)
+	}
+	if len(c.messages) != 2 || !d.continuation || d.fsm.CanStartResponse() {
+		t.Fatalf("invalid batch handling: %+v", c.messages)
+	}
+	for i, id := range []string{"c-one", "c-two"} {
+		m := c.messages[i]
+		var out functionOutputEnvelope
+		if m.Type != "response.item.create" || m.Item.Type != "function_call_output" || m.Item.CallID != id || json.Unmarshal([]byte(m.Item.Output), &out) != nil || out.CallID != id || out.Tool != "dispatch_job" {
+			t.Fatalf("bad output %+v", m)
+		}
+	}
+	d.flushTranscripts(time.Now(), true)
+	if err := d.request(t.Context(), ""); err != nil {
+		t.Fatal(err)
+	}
+	if len(c.messages) != 3 || c.messages[2].Type != "response.create" || d.continuation || len(p.started) != 0 {
+		t.Fatal("duplicate calls or wrong continuation")
+	}
+}
+
+func TestIncompleteAndFailedCallsCannotAct(t *testing.T) {
+	d := testDesk(t, &recordingLive{})
+	feed(t, d, `{"type":"response.event","delegation_id":"d","event":{"type":"response.created","response":{"id":"r"}}}`)
+	feed(t, d, `{"type":"response.event","delegation_id":"d","event":{"type":"response.function_call_arguments.done","arguments":"{}"}}`)
+	feed(t, d, `{"type":"response.event","delegation_id":"d","event":{"type":"response.output_item.done","item":{"type":"function_call","name":"park_session","call_id":"c","arguments":"{}"}}}`)
+	feed(t, d, `{"type":"response.event","delegation_id":"d","event":{"type":"response.failed","response":{"id":"r"}}}`)
+	feed(t, d, `{"type":"response.event","delegation_id":"d","event":{"type":"response.completed","response":{"id":"r"}}}`)
+	if d.toolsRunning != 0 || !d.fsm.CanStartResponse() {
+		t.Fatal("failed work triggered an action or left desk busy")
+	}
+	var ev openairt.ServerEvent
+	ev.Type = "response.event"
+	ev.Event.Type = "response.output_item.done"
+	ev.Event.Item.Type = "function_call"
+	ev.Event.Item.Status = "incomplete"
+	if err := d.handleServer(t.Context(), ev); err == nil {
+		t.Fatal("accepted incomplete item")
+	}
+}
+
+func TestParkPreventsFurtherResponses(t *testing.T) {
+	c := &recordingLive{}
+	d := testDesk(t, c)
 	d.RequestPark()
-	if err := d.maybeCreateResponse(context.Background()); err != nil {
+	if err := d.request(t.Context(), "another task"); err != nil {
 		t.Fatal(err)
 	}
-	if client.creates != 0 || !d.pendingContinuation {
-		t.Fatalf("Park admitted a new response: creates=%d pending=%v", client.creates, d.pendingContinuation)
+	if len(c.messages) != 0 || d.fsm.State() != StateParking {
+		t.Fatal("new work admitted while parking")
 	}
 }
 
-type blockingCreateRealtime struct {
-	recordingRealtime
-	entered chan struct{}
-	release chan struct{}
-}
-
-func (r *blockingCreateRealtime) CreateResponse(ctx context.Context, eventID string) error {
-	r.creates++
-	r.createEventIDs = append(r.createEventIDs, eventID)
-	close(r.entered)
-	select {
-	case <-r.release:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
-	}
-}
-
-func TestParkSerializesWithResponseCreateAdmission(t *testing.T) {
-	client := &blockingCreateRealtime{entered: make(chan struct{}), release: make(chan struct{})}
-	d := testDesk(t, client)
-	responseDone := make(chan error, 1)
-	go func() { responseDone <- d.requestResponse(context.Background()) }()
-	<-client.entered
-
-	parkDone := make(chan struct{})
-	go func() {
-		d.RequestPark()
-		close(parkDone)
-	}()
-	select {
-	case <-parkDone:
-		t.Fatal("Park transitioned while response.create was still being written")
-	case <-time.After(25 * time.Millisecond):
-	}
-	if got := d.fsm.State(); got != StateLive {
-		t.Fatalf("state during response.create = %s, want LIVE", got)
-	}
-
-	close(client.release)
-	if err := <-responseDone; err != nil {
+func TestBriefingRequiresCurrentExplicitReceipt(t *testing.T) {
+	c := &recordingLive{}
+	d := testDesk(t, c)
+	st := &attentionTestStore{claimed: []store.Attention{{ID: 7, SpeechText: "First job done"}, {ID: 3, SpeechText: "Second job done"}}, summary: "a durable completion"}
+	d.Store = st
+	ctx := t.Context()
+	if err := d.welcome(ctx); err != nil {
 		t.Fatal(err)
 	}
-	select {
-	case <-parkDone:
-	case <-time.After(time.Second):
-		t.Fatal("Park did not resume after response.create completed")
+	if len(c.messages) != 2 || !strings.Contains(c.messages[0].Content, st.summary) || st.summarySaved != 0 {
+		t.Fatal("debrief context missing or overwritten")
 	}
-	if got := d.fsm.State(); got != StateParking {
-		t.Fatalf("state after serialized Park = %s, want PARKING", got)
+	id := d.briefingID
+	if id == "" {
+		t.Fatal("briefing ID empty")
 	}
-}
-
-func TestResponseCreateErrorsAreCorrelatedByEventID(t *testing.T) {
-	client := &recordingRealtime{}
-	d := testDesk(t, client)
-	if err := d.requestResponse(context.Background()); err != nil {
+	feed(t, d, `{"type":"session.commentary.appended"}`)
+	feed(t, d, `{"type":"session.output_transcript.delta","delta":"your jobs are done"}`)
+	d.flushTranscripts(time.Now(), true)
+	if err := d.markRead(ctx, "old-session"); err != nil {
 		t.Fatal(err)
 	}
-	if len(client.createEventIDs) != 1 || client.createEventIDs[0] == "" {
-		t.Fatalf("response.create event IDs = %v", client.createEventIDs)
+	if len(st.acknowledged) > 0 {
+		t.Fatal("implicit or stale acknowledgment")
 	}
-	createEventID := client.createEventIDs[0]
-	pendingQuestion := false
-
-	unrelated := json.RawMessage(`{"type":"error","error":{"type":"invalid_request_error","code":"invalid_value","message":"unrelated session update rejected","event_id":"other-event"}}`)
-	if err := d.handleServer(context.Background(), openairt.ServerEvent{Type: openairt.EvError, Raw: unrelated}, &pendingQuestion); err != nil {
-		t.Fatal(err)
-	}
-	if !d.fsm.Busy() || d.responseCreateEventID != createEventID || d.pendingContinuation {
-		t.Fatalf("unrelated error mutated response state: busy=%v pendingID=%q continuation=%v", d.fsm.Busy(), d.responseCreateEventID, d.pendingContinuation)
-	}
-
-	matched := json.RawMessage(fmt.Sprintf(`{"type":"error","error":{"type":"invalid_request_error","code":"invalid_request","message":"response rejected","event_id":%q}}`, createEventID))
-	if err := d.handleServer(context.Background(), openairt.ServerEvent{Type: openairt.EvError, Raw: matched}, &pendingQuestion); err != nil {
-		t.Fatal(err)
-	}
-	if d.fsm.Busy() || d.responseCreateEventID != "" {
-		t.Fatal("matched response.create rejection left the Desk permanently busy")
-	}
-	if !d.pendingContinuation {
-		t.Fatal("matched response.create rejection did not preserve a retry opportunity")
-	}
-}
-
-// Only the run loop drains d.urgent. A blocking send would therefore stop that
-// same loop draining the sideband reader's channel, so client.Read would stop
-// being called and the WebSocket's read-driven keepalive would die with it.
-// Overflow must degrade to a dropped injection, never to a wedged session.
-func TestUrgentQueueOverflowNeverBlocksTheRunLoop(t *testing.T) {
-	d := testDesk(t, &recordingRealtime{})
-	capacity := cap(d.urgent)
-	if capacity == 0 {
-		t.Fatal("urgent lane must be buffered")
-	}
-
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		for i := 0; i < capacity*2; i++ {
-			d.queueUrgent(injection{role: "system", text: "briefing", attention: []int64{int64(i)}},
-				events.KindJobNeedsApproval)
+	st.claimed = []store.Attention{{ID: 9, SpeechText: "Another job done"}}
+	for range 2 {
+		if err := d.markRead(ctx, id); err != nil {
+			t.Fatal(err)
 		}
-	}()
-	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
-		t.Fatal("queueUrgent blocked once the urgent lane filled")
 	}
+	if !reflect.DeepEqual(st.acknowledged, []int64{3, 7}) || d.briefingID == id || d.briefingID == "" {
+		t.Fatal("did not advance exactly once")
+	}
+	d.releaseAttentionClaim()
+	if !st.released || len(st.acknowledged) != 2 {
+		t.Fatal("unread notices lost at park")
+	}
+}
 
-	if got := len(d.urgent); got != capacity {
-		t.Fatalf("buffered urgent injections = %d, want %d", got, capacity)
+func TestContextBoundsPreserveCharacters(t *testing.T) {
+	c := &recordingLive{}
+	d := testDesk(t, c)
+	if err := d.contextUpdate(t.Context(), "session.thinking.append", strings.Repeat("💡", 600)); err != nil {
+		t.Fatal(err)
 	}
-	// The retained items must still be intact and drainable in order.
-	first := <-d.urgent
-	if len(first.attention) != 1 || first.attention[0] != 0 {
-		t.Fatalf("first retained injection = %v, want attention row 0", first.attention)
+	if got := c.messages[0].Content; len(got) > 480 || strings.Contains(got, "�") {
+		t.Errorf("bad UTF-8 boundary: %q", got)
+	}
+}
+
+type usageStore struct {
+	attentionTestStore
+	cost   float64
+	tokens int64
+}
+
+func (s *usageStore) AddUsage(_ context.Context, _ string, in, out int64, cost float64) error {
+	s.cost += cost
+	s.tokens += in + out
+	return nil
+}
+
+func TestLiveUsageAndResponseReplay(t *testing.T) {
+	d := testDesk(t, &recordingLive{})
+	st := &usageStore{}
+	d.Store = st
+	for _, n := range []int{30, 30, 1, 60} {
+		feed(t, d, fmt.Sprintf(`{"type":"session.usage.updated","usage":{"seconds":%d}}`, n))
+	}
+	for range 2 {
+		feed(t, d, `{"type":"response.event","event":{"type":"response.created","response":{"id":"r"}}}`)
+		feed(t, d, `{"type":"response.event","event":{"type":"response.completed","response":{"id":"r","usage":{"input_tokens":11,"output_tokens":5}}}}`)
+	}
+	if st.cost != 0.05 || st.tokens != 16 || d.fsm.Busy() {
+		t.Fatalf("cost=%v tokens=%v", st.cost, st.tokens)
 	}
 }

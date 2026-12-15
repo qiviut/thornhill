@@ -272,17 +272,9 @@ disabled audit row.
 - There is no generic application-level checkpoint protocol for pausing arbitrary
   external resources; failed-job resume relies on durable history, artifacts,
   progress evidence, and verification before repeat.
-- `gpt-live-1` is announced but not yet available in the API. OpenAI publishes an
-  access request form for it ([`gpt-live-1` in the
-  API](https://openai.com/form/gpt-live-1-in-the-api/), [introducing
-  GPT-Live](https://openai.com/index/introducing-gpt-live/)), while the API model
-  catalog, changelog, and Realtime guide carry no `gpt-live-1` entry and no `live`
-  endpoint — rechecked 2026-07-26. The documented Realtime family therefore
-  remains the supported integration target. Do not repoint `REALTIME_MODEL` at it
-  before the API exposes it: an unknown model ID fails the sideband dial and drops
-  every call onto the L1/L2 error ladder. Re-evaluate when the API surface and its
-  protocol are published, since the announcement suggests a session model that may
-  not match the current `/v1/realtime/calls` plus sideband topology.
+- The July 2026 investigation used Realtime. The current desk uses
+  [GPT-Live 1.1](https://developers.openai.com/api/docs/guides/live)
+  with WebRTC and an authenticated sideband. See the [current configuration](../../README.md#models-and-providers).
 - UI component expiry is platform behavior, not consent expiry; operators may
   need to use a text command after a button is disabled.
 - Web Push delivery is platform/provider best effort, not a completion receipt.

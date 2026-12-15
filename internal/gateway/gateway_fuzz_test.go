@@ -8,23 +8,25 @@ import (
 	"testing"
 
 	"thornhill/internal/config"
+	"thornhill/internal/openairt"
 )
 
 func FuzzValidCallID(f *testing.F) {
-	f.Add("rtc_valid-ABC_123")
+	f.Add("live_valid-ABC_123")
 	f.Add("not-a-call")
-	f.Add("rtc_")
+	f.Add("live_")
+	f.Add("live_" + strings.Repeat("x", 129))
 	f.Fuzz(func(t *testing.T, callID string) {
 		if len(callID) > 4096 {
 			callID = callID[:4096]
 		}
-		if !validCallID(callID) {
+		if !openairt.ValidSessionID(callID) {
 			return
 		}
-		if !strings.HasPrefix(callID, "rtc_") || len(callID) <= len("rtc_") {
+		if !strings.HasPrefix(callID, "live_") || len(callID) <= len("live_") || len(callID) > len("live_")+128 {
 			t.Fatalf("accepted malformed call ID %q", callID)
 		}
-		for _, r := range callID[len("rtc_"):] {
+		for _, r := range callID[len("live_"):] {
 			if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '_' || r == '-') {
 				t.Fatalf("accepted call ID with unsafe rune %q in %q", r, callID)
 			}

@@ -22,6 +22,10 @@ describe("control protocol", () => {
     expect(parseServerMessage(eventFrame({ seq: 1, kind: "job.invented", payload: null }))).toBeNull();
     expect(parseServerMessage(eventFrame({ seq: 1, kind: "transcript.user", payload: { text: 7 } }))).toBeNull();
     expect(parseServerMessage(eventFrame({ seq: 1, kind: "session.state", payload: { state: "UNKNOWN" } }))).toBeNull();
+    expect(parseServerMessage(eventFrame({ seq: 1, kind: "session.state", payload: { state: "LIVE" } }))).toBeNull();
+    expect(parseServerMessage(eventFrame({ seq: 1, kind: "session.state", payload: { state: "LIVE", desk_id: 1 } }))).toBeNull();
+    expect(parseServerMessage(eventFrame({ seq: 1, kind: "session.state", payload: { state: "LIVE", desk_id: "d1" } })))
+      .toEqual(eventFrame({ seq: 1, kind: "session.state", payload: { state: "LIVE", desk_id: "d1", reason: "" } }));
     expect(parseServerMessage(eventFrame({ seq: 1, kind: "job.done", job_id: "j1", payload: null }))).toBeNull();
   });
 
@@ -40,6 +44,22 @@ describe("control protocol", () => {
       display_name: "One",
       status: "done",
     });
+  });
+
+  it("accepts only display text and the briefing id, never authority fields", () => {
+    const parse = (kind: string, payload: unknown) => parseServerMessage(eventFrame({ seq: 1, kind, payload }));
+    const lines = ["Build complete", "<b>Ask for approval</b>"];
+    expect(parse("briefing.pending", { id: "b1", lines, decision: "allow_once" }))
+      .toEqual(eventFrame({ seq: 1, kind: "briefing.pending", payload: { id: "b1", lines } }));
+    expect(parse("briefing.acknowledged", { id: "b1", lines }))
+      .toEqual(eventFrame({ seq: 1, kind: "briefing.acknowledged", payload: { id: "b1" } }));
+    for (const invalid of [null, {}, "job", [], [42], ["ok", ""], ["ok", { decision: "allow_once" }]]) {
+      expect(parse("briefing.pending", { id: "b1", lines: invalid })).toBeNull();
+    }
+    for (const id of ["", "  ", 42, null, undefined]) {
+      expect(parse("briefing.pending", { id, lines })).toBeNull();
+      expect(parse("briefing.acknowledged", { id })).toBeNull();
+    }
   });
 
   it("sanitizes nested job data and drops unknown authority-bearing fields", () => {
@@ -124,7 +144,7 @@ describe("control protocol", () => {
     const go = readFileSync(new URL("../../internal/events/bus.go", import.meta.url), "utf8");
     const goKinds = [...go.matchAll(/Kind\w+\s+=\s+"([^"]+)"/g)].map((match) => match[1]).sort();
     const classified = [...HANDLED_EVENT_KINDS, ...INTENTIONALLY_IGNORED_EVENT_KINDS];
-    expect(EVENT_KINDS).toHaveLength(19);
+    expect(EVENT_KINDS).toHaveLength(21);
     expect(new Set(EVENT_KINDS).size).toBe(EVENT_KINDS.length);
     expect(new Set(classified).size).toBe(classified.length);
     expect([...EVENT_KINDS].sort()).toEqual(goKinds);

@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  getPushStatus,
   parsePushConfig,
   pushStatusLabel,
   pushSubscriptionRequest,
@@ -48,6 +49,27 @@ describe("push configuration boundary", () => {
     expect(pushStatusLabel("subscribed")).toBe("Alerts on");
     expect(pushStatusLabel("denied")).toBe("Alerts blocked");
     expect(pushStatusLabel("disabled")).toBe("Alerts off");
+  });
+
+  it.each([
+    ["default", false, "disabled"],
+    ["default", true, "prompt"],
+    ["denied", true, "denied"],
+    ["granted", false, "subscribed"],
+  ] as const)("checks permission %s with push enabled=%s before reading subscriptions", async (permission, enabled, expected) => {
+    const getSubscription = vi.fn(async () => ({ endpoint: "https://push.example/capability" }));
+    const worker = { pushManager: { getSubscription } };
+    const notification = { permission };
+    vi.stubGlobal("Notification", notification);
+    vi.stubGlobal("window", { isSecureContext: true, PushManager: {}, Notification: notification });
+    vi.stubGlobal("navigator", {
+      serviceWorker: { register: async () => worker, ready: Promise.resolve(worker) },
+    });
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({
+      enabled, public_key: enabled ? "AQID" : "",
+    }))));
+    await expect(getPushStatus()).resolves.toBe(expected);
+    expect(getSubscription).toHaveBeenCalledTimes(permission === "granted" ? 1 : 0);
   });
 
   it("requests permission before any await that can consume user activation", async () => {

@@ -14,7 +14,6 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"mime/multipart"
 	"net"
 	"net/http"
 	"net/url"
@@ -23,6 +22,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/coder/websocket"
 
@@ -31,6 +31,7 @@ import (
 	"thornhill/internal/desk"
 	"thornhill/internal/events"
 	"thornhill/internal/notify"
+	"thornhill/internal/openairt"
 	"thornhill/internal/store"
 )
 
@@ -58,11 +59,13 @@ type Gateway struct {
 	mu       sync.Mutex
 	deskStop context.CancelFunc
 	current  *desk.Desk
+	deskID   string // local generation, never a provider ID or authorization credential
 	deskWG   sync.WaitGroup
 	closing  bool
+	snapshot deskSnapshot
 
 	// deskLaunch overrides desk startup in tests; nil means g.startDesk.
-	deskLaunch func(callID string)
+	deskLaunch func(sessionID string) string
 }
 
 func (g *Gateway) upstream() string {
@@ -230,7 +233,7 @@ func (g *Gateway) routeSpecs() []routeSpec {
 			Security: routeSecurity{
 				Pattern: "POST /offer", Caller: "Operator browser or deliberate non-browser client",
 				Boundary: "Tailnet plus browser Origin policy; no-Origin clients accepted",
-				Data:     "SDP and current spend admission state", Authority: "Create a billable provider call and replace the active desk",
+				Data:     "SDP, desk ID, and current spend admission state", Authority: "Create a billable provider call and replace the active desk",
 			},
 			Handler: http.HandlerFunc(g.handleOffer),
 		},
@@ -238,14 +241,14 @@ func (g *Gateway) routeSpecs() []routeSpec {
 			Security: routeSecurity{
 				Pattern: "GET /ws", Caller: "Operator browser or deliberate non-browser client",
 				Boundary: "Tailnet plus browser Origin policy; no-Origin clients accepted",
-				Data:     "Recent events, transcripts, jobs, and client state", Authority: "Inject operator intent and control the active desk",
+				Data:     "Recent events, transcripts, jobs, briefings, desk ID, and client state", Authority: "Inject operator intent, acknowledge briefings, and control the active desk",
 			},
 			Handler: http.HandlerFunc(g.handleWS),
 		},
 		{
 			Security: routeSecurity{
 				Pattern: "GET /events", Caller: "Tailnet-admitted observer",
-				Boundary: "Tailnet perimeter", Data: "Recent and live events, including transcripts and job state",
+				Boundary: "Tailnet perimeter", Data: "Recent and live events, including transcripts, job state, desk ID, and briefings",
 				Authority: "Read-only observation",
 			},
 			Handler: http.HandlerFunc(g.handleSSE),
@@ -578,20 +581,31 @@ func withLogging(next http.Handler, log *slog.Logger) http.Handler {
 	})
 }
 
-// handleOffer relays the browser's SDP to POST {upstream}/v1/realtime/calls
-// as multipart form data (fields per docs/vendor/openai/realtime-webrtc.md:
-// "sdp" and "session"), captures the call_id from the Location header, and
-// spins up a Desk on the sideband. Budget breaker sits here: no new calls
-// past the daily estimate.
+const maxSignalingBytes = 1 << 20
+
+// Keep the browser-facing exchange SDP-only. The gateway owns the Live
+// configuration, session ID, and authorization for the sideband.
 func (g *Gateway) handleOffer(w http.ResponseWriter, r *http.Request) {
 	defer r.Body.Close()
 	if !g.originAllowed(r) {
 		http.Error(w, "origin not allowed", http.StatusForbidden)
 		return
 	}
-	offer, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
-	if err != nil || len(bytes.TrimSpace(offer)) == 0 {
-		http.Error(w, "empty sdp offer", http.StatusBadRequest)
+	g.mu.Lock()
+	closing := g.closing
+	g.mu.Unlock()
+	if closing {
+		http.Error(w, "desk shutting down", http.StatusServiceUnavailable)
+		return
+	}
+	offer, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxSignalingBytes))
+	var tooLarge *http.MaxBytesError
+	if errors.As(err, &tooLarge) {
+		http.Error(w, "SDP offer too large", http.StatusRequestEntityTooLarge)
+		return
+	}
+	if err != nil || !validSDP(string(offer)) {
+		http.Error(w, "invalid SDP offer", http.StatusBadRequest)
 		return
 	}
 
@@ -612,92 +626,91 @@ func (g *Gateway) handleOffer(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	sessionCfg, _ := json.Marshal(map[string]any{
-		"type":  "realtime",
-		"model": g.Cfg.RealtimeModel,
-		"audio": map[string]any{
-			"input": map[string]any{
-				// Establish Desk-owned response serialization in the atomic call
-				// configuration. Waiting for the later sideband session.update
-				// leaves a first-utterance race with the provider defaults.
-				"turn_detection": map[string]any{
-					"type":               "semantic_vad",
-					"create_response":    false,
-					"interrupt_response": false,
-				},
-			},
-			"output": map[string]any{"voice": g.Cfg.Voice},
-		},
+	body, err := json.Marshal(map[string]any{
+		"session":   desk.LiveSession(g.Cfg.LiveModel, g.Cfg.Voice, g.Cfg.ReasoningModel),
+		"transport": map[string]string{"type": "webrtc", "sdp": string(offer)},
 	})
-
-	var form bytes.Buffer
-	mw := multipart.NewWriter(&form)
-	_ = mw.WriteField("sdp", string(offer))
-	_ = mw.WriteField("session", string(sessionCfg))
-	_ = mw.Close()
-
-	req, err := http.NewRequestWithContext(r.Context(), http.MethodPost,
-		g.upstream()+"/v1/realtime/calls", &form)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		http.Error(w, "invalid session configuration", http.StatusInternalServerError)
 		return
 	}
-	req.Header.Set("Content-Type", mw.FormDataContentType())
+	req, err := http.NewRequestWithContext(r.Context(), http.MethodPost,
+		g.upstream()+"/v1/live/sessions", bytes.NewReader(body))
+	if err != nil {
+		http.Error(w, "invalid provider configuration", http.StatusInternalServerError)
+		return
+	}
+	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+g.Cfg.OpenAIKey)
 	req.Header.Set("OpenAI-Safety-Identifier", g.Cfg.SafetyID)
 
-	resp, err := (&http.Client{Timeout: 30 * time.Second}).Do(req)
+	// A redirect could replay a billable request or disclose the offer.
+	client := &http.Client{Timeout: 30 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}}
+	resp, err := client.Do(req)
 	if err != nil {
-		g.voiceDown("call create failed: " + err.Error())
-		http.Error(w, "upstream unreachable", http.StatusBadGateway)
+		if r.Context().Err() == nil {
+			g.voiceDown("Live session provider unreachable")
+			http.Error(w, "upstream unreachable", http.StatusBadGateway)
+		}
 		return
 	}
 	defer resp.Body.Close()
-	answer, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if resp.StatusCode/100 != 2 {
-		g.voiceDown(fmt.Sprintf("call create http %d: %s", resp.StatusCode, truncate(string(answer), 200)))
+	// Never forward a provider error body into the browser or retained bus.
+	if resp.StatusCode != http.StatusCreated {
+		g.voiceDown(fmt.Sprintf("Live session creation failed (HTTP %d)", resp.StatusCode))
 		http.Error(w, "upstream error", http.StatusBadGateway)
 		return
 	}
-
-	loc := resp.Header.Get("Location") // e.g. /v1/realtime/calls/rtc_123
-	parts := strings.Split(strings.TrimRight(loc, "/"), "/")
-	callID := parts[len(parts)-1]
-	if !validCallID(callID) {
-		g.Log.Warn("invalid call id from Location", "location", loc)
-		http.Error(w, "upstream response missing a valid call id", http.StatusBadGateway)
+	var answer struct {
+		Session struct {
+			ID string `json:"id"`
+		} `json:"session"`
+		Transport struct {
+			Type string `json:"type"`
+			SDP  string `json:"sdp"`
+		} `json:"transport"`
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxSignalingBytes+1))
+	if err != nil || len(raw) > maxSignalingBytes || !utf8.Valid(raw) || json.Unmarshal(raw, &answer) != nil ||
+		!openairt.ValidSessionID(answer.Session.ID) || answer.Transport.Type != "webrtc" || !validSDP(answer.Transport.SDP) {
+		g.voiceDown("Invalid Live session response")
+		http.Error(w, "invalid upstream session", http.StatusBadGateway)
 		return
 	}
-	g.Log.Info("call created", "call_id", callID)
+	if r.Context().Err() != nil {
+		return
+	}
 
 	launch := g.deskLaunch
 	if launch == nil {
 		launch = g.startDesk
 	}
-	launch(callID)
+	deskID := launch(answer.Session.ID)
+	if deskID == "" {
+		http.Error(w, "desk shutting down", http.StatusServiceUnavailable)
+		return
+	}
 
+	w.Header().Set("X-Thornhill-Desk-ID", deskID)
+	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Content-Type", "application/sdp")
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(answer)
+	_, _ = io.WriteString(w, answer.Transport.SDP)
 }
 
-func validCallID(callID string) bool {
-	if !strings.HasPrefix(callID, "rtc_") || len(callID) == len("rtc_") {
-		return false
-	}
-	for _, r := range callID[len("rtc_"):] {
-		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '_' || r == '-') {
-			return false
-		}
-	}
-	return true
+// Check the SDP envelope without reformatting the negotiated media lines.
+func validSDP(s string) bool {
+	version, rest, ok := strings.Cut(s, "\n")
+	return ok && (version == "v=0" || version == "v=0\r") && strings.TrimSpace(rest) != "" &&
+		utf8.ValidString(s) && !strings.ContainsRune(s, 0)
 }
 
-func (g *Gateway) startDesk(callID string) {
+func (g *Gateway) startDesk(sessionID string) string {
 	g.mu.Lock()
 	if g.closing {
 		g.mu.Unlock()
-		return
+		return ""
 	}
 	if g.deskStop != nil {
 		g.deskStop() // single user: a new call supersedes the old desk
@@ -706,26 +719,37 @@ func (g *Gateway) startDesk(callID string) {
 	g.deskStop = cancel
 	var d *desk.Desk
 	d = desk.New(desk.Deps{
-		APIKey:          g.Cfg.OpenAIKey,
-		RealtimeWSURL:   g.Cfg.OpenAIRealtimeWSURL,
-		TranscribeModel: g.Cfg.TranscribeModel,
-		Dispatcher:      g.Dispatcher,
-		Store:           g.Store,
-		Bus:             g.Bus,
-		Log:             g.Log.With("comp", "desk"),
-		FSMConfig:       desk.DefaultFSMConfig(g.Cfg.QuietAfter, g.Cfg.ParkAfter, g.Cfg.RolloverAt),
+		APIKey:     g.Cfg.OpenAIKey,
+		LiveWSURL:  g.Cfg.OpenAILiveWSURL,
+		SafetyID:   g.Cfg.SafetyID,
+		Dispatcher: g.Dispatcher,
+		Store:      g.Store,
+		Bus:        g.Bus,
+		Log:        g.Log.With("comp", "desk"),
+		FSMConfig:  desk.DefaultFSMConfig(g.Cfg.QuietAfter, g.Cfg.ParkAfter, g.Cfg.RolloverAt),
 		PublishState: func(state desk.State, reason string) {
 			g.publishDeskState(d, state, reason)
 		},
+		PublishBriefing: func(kind string, payload any) {
+			g.publishBriefing(d, kind, payload)
+		},
 	})
-	g.current = d
+	deskID := store.NewULID()
+	g.current, g.deskID = d, deskID
+	// No replay of the superseded session while its replacement dials.
+	g.snapshot = deskSnapshot{through: g.snapshot.through}
 	g.deskWG.Add(1)
 	g.mu.Unlock()
 
 	go func() {
 		defer g.deskWG.Done()
 		defer cancel()
-		reason, err := d.Run(dctx, callID)
+		reason, err := d.Run(dctx, sessionID)
+		g.mu.Lock()
+		defer g.mu.Unlock()
+		if g.current != d {
+			return
+		}
 		switch {
 		case err == nil:
 			g.Log.Info("desk parked", "reason", reason)
@@ -733,15 +757,17 @@ func (g *Gateway) startDesk(callID string) {
 			g.Log.Debug("desk cancelled", "reason", reason)
 		default:
 			g.Log.Warn("desk ended with error", "reason", reason, "err", err)
-			g.voiceDown("session error: " + err.Error())
+			g.voiceDown("Live session disconnected")
 		}
-		g.mu.Lock()
-		if g.current == d {
-			g.current = nil
-			g.deskStop = nil
+		// Sideband startup can fail before Run has published any state.
+		// Release the browser's WebRTC resources even in this case.
+		if !g.snapshot.parked {
+			g.publishStateLocked(desk.StateParked, string(desk.ParkDisconnect))
 		}
-		g.mu.Unlock()
+		g.current, g.deskID = nil, ""
+		g.deskStop = nil
 	}()
+	return deskID
 }
 
 // Shutdown prevents new desks, cancels the active generation, and waits for
@@ -767,6 +793,41 @@ func (g *Gateway) Shutdown(ctx context.Context) error {
 	}
 }
 
+// Keep the current session and briefing even when job activity rotates them
+// out of the replay buffer. These immutable bus events retain their sequence
+// numbers so reconnecting clients can deduplicate them.
+type deskSnapshot struct {
+	state, briefing events.Event
+	through         int64
+	parked          bool
+}
+
+func (s deskSnapshot) supersedes(e events.Event) bool {
+	return e.Seq <= s.through && (e.Kind == events.KindSessionState ||
+		e.Kind == events.KindBriefingPending || e.Kind == events.KindBriefingAcknowledged)
+}
+
+func (g *Gateway) publishBriefing(d *desk.Desk, kind string, payload any) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.current != d || g.snapshot.parked {
+		return
+	}
+	g.snapshot.briefing = g.Bus.Publish(kind, "", payload)
+	g.snapshot.through = g.snapshot.briefing.Seq
+}
+
+func (g *Gateway) publishStateLocked(state desk.State, reason string) {
+	g.snapshot.state = g.Bus.PublishSync(events.KindSessionState, "", map[string]string{
+		"state": string(state), "reason": reason, "desk_id": g.deskID,
+	})
+	g.snapshot.through = g.snapshot.state.Seq
+	g.snapshot.parked = state == desk.StateParked
+	if g.snapshot.parked {
+		g.snapshot.briefing = events.Event{}
+	}
+}
+
 func (g *Gateway) publishDeskState(d *desk.Desk, state desk.State, reason string) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -774,7 +835,7 @@ func (g *Gateway) publishDeskState(d *desk.Desk, state desk.State, reason string
 	// section. Otherwise a replacement Desk can publish LIVE after the check
 	// and then be torn down by the old Desk's stale PARKED event.
 	if g.current == d {
-		g.Bus.PublishSync(events.KindSessionState, "", map[string]string{"state": string(state), "reason": reason})
+		g.publishStateLocked(state, reason)
 	}
 }
 
@@ -783,27 +844,22 @@ func (g *Gateway) voiceDown(msg string) {
 	g.Bus.Publish(events.KindErrorVoice, "", map[string]string{"message": msg, "play": "voice_down"})
 }
 
-// truncate bounds by runes, not bytes. These strings are upstream error bodies of
-// unknown encoding that flow into logs and the error bus; a byte cut can split a
-// multi-byte sequence and emit replacement characters.
-func truncate(s string, n int) string {
-	runes := []rune(s)
-	if len(runes) <= n {
-		return s
-	}
-	return string(runes[:n]) + "…"
-}
-
 // --- control WebSocket ---
 
 type clientMsg struct {
-	Type   string `json:"type"` // state|text|park
+	Type   string `json:"type"` // state|text|park|briefing_ack
+	ID     string `json:"id"`
+	DeskID string `json:"desk_id"`
 	Muted  bool   `json:"muted"`
 	Hidden bool   `json:"hidden"`
 	Text   string `json:"text"`
 }
 
 func (g *Gateway) handleWS(w http.ResponseWriter, r *http.Request) {
+	if !g.originAllowed(r) {
+		http.Error(w, "origin not allowed", http.StatusForbidden)
+		return
+	}
 	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
 		// The request host is accepted by default. ALLOWED_ORIGINS can add
 		// an explicit Vite development origin without opening CSWSH broadly.
@@ -820,7 +876,12 @@ func (g *Gateway) handleWS(w http.ResponseWriter, r *http.Request) {
 
 	// Writer: bus events (with replay) + heartbeat.
 	go func() {
+		// Take the snapshot and subscribe under the same fence as publication.
+		// Writes happen after unlocking so a slow browser cannot block the Desk.
+		g.mu.Lock()
+		snapshot := g.snapshot
 		evs := g.Bus.Subscribe(ctx, true)
+		g.mu.Unlock()
 		hb := time.NewTicker(5 * time.Second)
 		defer hb.Stop()
 		write := func(v any) bool {
@@ -832,6 +893,12 @@ func (g *Gateway) handleWS(w http.ResponseWriter, r *http.Request) {
 			werr := conn.Write(wctx, websocket.MessageText, data)
 			wcancel()
 			return werr == nil
+		}
+		for _, e := range []events.Event{snapshot.state, snapshot.briefing} {
+			if e.Seq != 0 && !write(map[string]any{"type": "event", "event": e}) {
+				cancel()
+				return
+			}
 		}
 		for {
 			select {
@@ -846,6 +913,9 @@ func (g *Gateway) handleWS(w http.ResponseWriter, r *http.Request) {
 				if !ok {
 					return
 				}
+				if snapshot.supersedes(e) {
+					continue
+				}
 				if !write(map[string]any{"type": "event", "event": e}) {
 					cancel()
 					return
@@ -856,35 +926,39 @@ func (g *Gateway) handleWS(w http.ResponseWriter, r *http.Request) {
 
 	// Reader: client state and text fallback.
 	for {
-		_, data, err := conn.Read(ctx)
+		kind, data, err := conn.Read(ctx)
 		if err != nil {
 			g.Log.Debug("control ws closed", "err", err)
 			return
+		}
+		if kind != websocket.MessageText {
+			continue
 		}
 		var m clientMsg
 		if err := json.Unmarshal(data, &m); err != nil {
 			g.Log.Debug("bad ws message", "err", err)
 			continue
 		}
+		// A tab can retain an old microphone, receipt, or delayed control
+		// message across a handoff. Bind the command to the desk it observed.
 		g.mu.Lock()
 		d := g.current
+		matches := m.DeskID != "" && m.DeskID == g.deskID
 		g.mu.Unlock()
+		if d == nil || !matches {
+			continue
+		}
 		switch m.Type {
 		case "state":
-			if d != nil {
-				d.SetClientState(m.Muted, m.Hidden)
-			}
+			d.SetClientState(m.Muted, m.Hidden)
 		case "text":
-			if d != nil {
-				d.InjectUserText(m.Text)
-			} else {
-				g.Bus.Publish(events.KindErrorVoice, "",
-					map[string]string{"message": "no live session; text queued nowhere — resume first"})
+			d.InjectUserText(m.Text)
+		case "briefing_ack":
+			if len(m.ID) <= 512 && strings.TrimSpace(m.ID) != "" {
+				d.AcknowledgeBriefing(m.ID)
 			}
 		case "park":
-			if d != nil {
-				d.RequestPark()
-			}
+			d.RequestPark()
 		}
 	}
 }

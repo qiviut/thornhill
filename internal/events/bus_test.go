@@ -232,3 +232,29 @@ closed:
 	}
 	t.Fatal("cancelled subscriber stayed registered in the fan-out map")
 }
+
+func TestBriefingIDsAreOnlyReplayedInMemory(t *testing.T) {
+	p := &blockingPersister{entered: make(chan struct{}), release: make(chan struct{})}
+	close(p.release)
+	b := NewBus(p, testLog())
+	b.Publish(KindBriefingPending, "", map[string]string{"id": "batch"})
+	b.Publish(KindBriefingAcknowledged, "", map[string]string{"id": "batch"})
+	b.Publish(KindJobDone, "job", nil)
+	if err := b.Close(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if len(p.events) != 1 || p.events[0].Kind != KindJobDone {
+		t.Fatalf("persisted events: %+v", p.events)
+	}
+	stream := b.Subscribe(t.Context(), true)
+	for _, kind := range []string{KindBriefingPending, KindBriefingAcknowledged, KindJobDone} {
+		select {
+		case ev := <-stream:
+			if ev.Kind != kind {
+				t.Errorf("want %s, got %s", kind, ev.Kind)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("missing replay")
+		}
+	}
+}

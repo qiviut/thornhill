@@ -31,6 +31,8 @@ const (
 	KindTranscriptIn           = "transcript.user"
 	KindTranscriptOut          = "transcript.assistant"
 	KindSessionState           = "session.state" // LIVE / QUIET / PARKED
+	KindBriefingPending        = "briefing.pending"
+	KindBriefingAcknowledged   = "briefing.acknowledged"
 	KindHermesHook             = "hermes.hook"
 	KindErrorVoice             = "error.voice"
 	KindUsage                  = "usage"
@@ -178,7 +180,11 @@ func (b *Bus) publish(kind, jobID string, payload any, syncPersistence bool) Eve
 	}
 	b.publishMu.Lock()
 	e := Event{Seq: b.seq.Add(1), TS: time.Now().UTC(), Kind: kind, JobID: jobID, Payload: raw}
-	persisted := b.enqueuePersistence(e, syncPersistence)
+	var persisted <-chan struct{}
+	// Briefing IDs are scoped to one desk. Only the attention row is durable.
+	if kind != KindBriefingPending && kind != KindBriefingAcknowledged {
+		persisted = b.enqueuePersistence(e, syncPersistence)
+	}
 
 	b.mu.Lock()
 	b.ring = append(b.ring, e)
