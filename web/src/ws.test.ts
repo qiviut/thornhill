@@ -118,6 +118,40 @@ describe("ControlLink", () => {
     expect(runtime.sockets).toHaveLength(1);
   });
 
+  it("skips duplicate replay across reconnects but accepts a restarted gateway", () => {
+    const runtime = new FakeRuntime();
+    const seen: string[] = [];
+    const link = new ControlLink({ onEvent: (e) => seen.push(e.ts), onLink: () => {} }, runtime);
+    const frame = (ts: string) => JSON.stringify({
+      type: "event", event: { seq: 1, ts, kind: "session.state", payload: { state: "PARKED" } },
+    });
+    link.start();
+    runtime.sockets[0].open();
+    runtime.sockets[0].message(frame("first"));
+    runtime.sockets[0].close();
+    runtime.advance(1000);
+    runtime.sockets[1].open();
+    runtime.sockets[1].message(frame("first"));
+    runtime.sockets[1].message(frame("restart"));
+    expect(seen).toEqual(["first", "restart"]);
+    link.stop();
+  });
+
+  it("reports unsent text on closed sockets, send errors and oversized UTF-8 frames", () => {
+    const runtime = new FakeRuntime();
+    const link = new ControlLink({ onEvent: () => {}, onLink: () => {} }, runtime);
+    link.start();
+    const socket = runtime.sockets[0];
+    expect(link.sendText("before open")).toBe(false);
+    socket.open();
+    expect(link.sendText("é".repeat(16384))).toBe(false);
+    expect(link.sendText("draft")).toBe(true);
+    expect(socket.sent).toEqual([JSON.stringify({ type: "text", text: "draft" })]);
+    socket.send = () => { throw new Error("closed"); };
+    expect(link.sendText("draft")).toBe(false);
+    link.stop();
+  });
+
   it("reports malformed frames without dispatching them", () => {
     const runtime = new FakeRuntime();
     const events: string[] = [];

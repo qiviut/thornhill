@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { ControlLink, type BusEvent } from "./ws";
 import { disposePrebaked, earcons, playPrebaked, prefetchPrebaked, unlockAudio } from "./earcons";
 import {
@@ -15,13 +15,10 @@ import {
   unsubscribePush,
 } from "./push";
 import { waitForIce, waitForRemoteAudioDrain } from "./voice-call";
+import { Icon, Wordmark } from "./Icon";
+import { JobBoard } from "./JobBoard";
+import { Transcript, type TranscriptLine } from "./Transcript";
 import { Diagnostics } from "./Diagnostics";
-
-interface TranscriptLine {
-  id: string;
-  who: "you" | "desk";
-  text: string;
-}
 
 const PREBAKE_KEYS = ["voice_lost", "voice_down", "backend_error", "resume_ok", "approval_needed", "budget_tripped"];
 
@@ -35,7 +32,6 @@ export default function App() {
   const [jobs, setJobs] = useState<Map<string, Job>>(new Map());
   const [ticker, setTicker] = useState<TranscriptLine[]>([]);
   const [notice, setNotice] = useState("");
-  const [text, setText] = useState("");
   const [pushStatus, setPushStatus] = useState<PushStatus>("checking");
   const [pushBusy, setPushBusy] = useState(false);
 
@@ -83,7 +79,7 @@ export default function App() {
 
   const connect = useCallback(async () => {
     if (pcRef.current || connectingRef.current) return;
-		cancelParkWork();
+    cancelParkWork();
     const generation = callGenerationRef.current + 1;
     callGenerationRef.current = generation;
     const controller = new AbortController();
@@ -92,9 +88,12 @@ export default function App() {
     connectingRef.current = true;
     setConnecting(true);
     setNotice("");
-    unlockAudio();
-    prefetchPrebaked(PREBAKE_KEYS);
     try {
+      if (!window.isSecureContext || !navigator.mediaDevices?.getUserMedia) {
+        throw new Error("Open Thornhill over HTTPS or localhost in a browser with microphone support.");
+      }
+      unlockAudio();
+      prefetchPrebaked(PREBAKE_KEYS);
       const mic = await navigator.mediaDevices.getUserMedia({ audio: true });
       if (!ownsCall()) {
         mic.getTracks().forEach((track) => {
@@ -110,13 +109,16 @@ export default function App() {
         pc.addTrack(track, mic);
       }
       pc.ontrack = (ev) => {
-				if (ownsCall() && pcRef.current === pc && audioRef.current) audioRef.current.srcObject = ev.streams[0];
+        if (ownsCall() && pcRef.current === pc && audioRef.current) audioRef.current.srcObject = ev.streams[0];
       };
       pc.onconnectionstatechange = () => {
-				if (!ownsCall() || pcRef.current !== pc) return;
+        if (!ownsCall() || pcRef.current !== pc) return;
         console.debug("rtc state", pc.connectionState);
         if (pc.connectionState === "failed") {
           earcons.linkLost();
+          setNotice("Voice connection lost. Resume to reconnect.");
+          sessionRef.current = "PARKED";
+          setSession("PARKED");
           teardownCall();
         }
       };
@@ -124,7 +126,7 @@ export default function App() {
       const offer = await pc.createOffer();
       if (!ownsCall()) return;
       await pc.setLocalDescription(offer);
-			if (!ownsCall()) return;
+      if (!ownsCall()) return;
       await waitForIce(pc, 1500, controller.signal);
       if (!ownsCall()) return;
 
@@ -140,13 +142,15 @@ export default function App() {
       const answer = await resp.text();
       if (!ownsCall()) return;
       await pc.setRemoteDescription({ type: "answer", sdp: answer });
-			if (!ownsCall() || pcRef.current !== pc) return;
+      if (!ownsCall() || pcRef.current !== pc) return;
       pushState();
       console.debug("call up");
     } catch (err) {
       if (callGenerationRef.current !== generation) return;
       console.warn("connect failed", err);
-      setNotice(String(err));
+      setNotice(err instanceof DOMException && err.name === "NotAllowedError"
+        ? "Microphone blocked. Allow microphone access in browser settings, then resume voice."
+        : err instanceof Error ? err.message : "Could not start voice. Check your connection and try again.");
       teardownCall();
       void playPrebaked("voice_down");
     } finally {
@@ -183,7 +187,8 @@ export default function App() {
     setSession("PARKED");
     setParkReason(reason);
     teardownCall();
-    if (reason === "rollover") {
+    // Replayed rollovers on a newly opened page must never start the mic.
+    if (parkedPC && reason === "rollover") {
       // Invisible re-materialization: same browser permission, new call.
       const rolloverGeneration = callGenerationRef.current;
       rolloverTimerRef.current = window.setTimeout(() => {
@@ -208,7 +213,7 @@ export default function App() {
             void finishPark(reason);
             break;
           }
-					cancelParkWork();
+          cancelParkWork();
           sessionRef.current = st;
           setSession(st);
           setParkReason(reason);
@@ -222,10 +227,10 @@ export default function App() {
           break;
         }
         case "transcript.user":
-          setTicker((t) => clip(t, { who: "you", text: e.payload.text }));
+          setTicker((t) => clip(t, { who: "you", text: e.payload.text, ts: e.ts }));
           break;
         case "transcript.assistant":
-          setTicker((t) => clip(t, { who: "desk", text: e.payload.text }));
+          setTicker((t) => clip(t, { who: "desk", text: e.payload.text, ts: e.ts }));
           break;
         case "job.queued":
         case "job.running":
@@ -272,13 +277,13 @@ export default function App() {
           if (key) void playPrebaked(key);
           break;
         }
-				case "job.approval_auto_denied":
-				case "job.approval_auto_allowed":
-				case "hermes.hook":
-				case "usage":
-					break;
+        case "job.approval_auto_denied":
+        case "job.approval_auto_allowed":
+        case "hermes.hook":
+        case "usage":
+          break;
         default:
-					assertNever(e);
+          assertNever(e);
       }
     },
     [cancelParkWork, finishPark],
@@ -289,8 +294,10 @@ export default function App() {
       onEvent: handleEvent,
       onLink: (up) => {
         setLinkUp(up);
-        if (up) earcons.linkOk();
-        else earcons.linkLost();
+        if (up) {
+          earcons.linkOk();
+          if (pcRef.current) pushState();
+        } else earcons.linkLost();
       },
       onProtocolError: setNotice,
     });
@@ -334,21 +341,15 @@ export default function App() {
   }, [pushBusy, pushStatus]);
 
   const toggleMute = useCallback(() => {
-    setMuted((m) => {
-      const next = !m;
-      micRef.current?.getAudioTracks().forEach((track) => {
-        track.enabled = !next;
-      });
-      mutedRef.current = next;
-      linkRef.current?.sendState(next, document.hidden);
-      return next;
+    if (sessionRef.current === "PARKING" || sessionRef.current === "PARKED") return;
+    const next = !mutedRef.current;
+    micRef.current?.getAudioTracks().forEach((track) => {
+      track.enabled = !next;
     });
-  }, []);
-
-  const ringTap = useCallback(() => {
-    if (sessionRef.current === "PARKED") void connect();
-    else if (sessionRef.current !== "PARKING") toggleMute();
-  }, [connect, toggleMute]);
+    mutedRef.current = next;
+    setMuted(next);
+    pushState();
+  }, [pushState]);
 
   const park = useCallback(() => {
     if (!linkRef.current?.sendPark()) {
@@ -365,152 +366,82 @@ export default function App() {
     setParkReason("finishing current audio");
   }, []);
 
-  const sendText = useCallback(() => {
-    const trimmed = text.trim();
-    if (!trimmed) return;
-    linkRef.current?.sendText(trimmed);
-    setTicker((t) => clip(t, { who: "you", text: trimmed }));
-    setText("");
-  }, [text]);
+  const sendText = useCallback((message: string) => {
+    if (sessionRef.current !== "LIVE" && sessionRef.current !== "QUIET") return false;
+    if (!linkRef.current?.sendText(message)) {
+      setNotice("Message not sent. Check the connection or shorten your message and try again.");
+      return false;
+    }
+    setTicker((t) => clip(t, { who: "you", text: message, ts: new Date().toISOString() }));
+    return true;
+  }, []);
 
-  const jobList = useMemo(() => {
-    const arr = [...jobs.values()];
-    const rank: Record<string, number> = { needs_approval: 0, parked_approval: 1, needs_input: 2, running: 3, queued: 4, failed: 5, done: 6, cancelled: 7 };
-    arr.sort((a, b) => (rank[a.status] ?? 9) - (rank[b.status] ?? 9));
-    return arr;
-  }, [jobs]);
-
-  const ringLabel =
-    session === "PARKED"
-      ? connecting
-        ? "DIALING"
-        : "TAP TO RESUME"
-      : session === "PARKING"
-        ? "DRAINING AUDIO"
-        : muted
-          ? "MUTED"
-          : session;
+  const active = session === "LIVE" || session === "QUIET";
+  const title = connecting ? "Connecting…" : session === "PARKED" ? "Session parked" :
+    session === "PARKING" ? "Finishing audio…" : muted ? "Mic muted" :
+    session === "QUIET" ? "Standing by" : "Session live";
+  const alertsLabel = pushBusy ? "Alerts…" : pushStatusLabel(pushStatus);
 
   return (
     <div className="app">
       <header>
-        <span className="brand">THORNHILL</span>
-        <span
-          className={`linkdot ${linkUp ? "up" : "down"}`}
-          role="status"
-          aria-live="polite"
-          aria-label={linkUp ? "Backend link up" : "Backend link down"}
-          title={linkUp ? "backend link up" : "backend link down"}
-        />
+        <Wordmark />
+        <div className="tools">
+          <span className={linkUp ? "status connected" : "status"} role="status" title="Gateway control link">
+            {linkUp ? "Connected" : "Reconnecting"}
+          </span>
+          <button type="button" className="secondary alerts" onClick={() => void togglePush()}
+            disabled={pushBusy || !["prompt", "subscribed"].includes(pushStatus)}
+            aria-label={alertsLabel} aria-pressed={pushStatus === "subscribed"}
+            title={pushStatus === "denied" ? "Enable notifications in browser settings" : alertsLabel}>
+            <Icon name="bell" size={18} /><span>{alertsLabel}</span>
+          </button>
+          <Diagnostics linkUp={linkUp} />
+        </div>
       </header>
 
       <main>
-      <p>Thornhill's voice is AI-generated, not a human voice.</p>
-      <button
-        type="button"
-        className={`ring ${session.toLowerCase()} ${muted ? "muted" : ""} ${connecting ? "connecting" : ""}`}
-        onClick={ringTap}
-        aria-label={session === "PARKED" ? "Resume voice session" : session === "PARKING" ? "Voice session is draining before park" : "Toggle mute"}
-      >
-        <span className="ring-label">{ringLabel}</span>
-        {(session === "PARKED" || session === "PARKING") && parkReason && <span className="ring-sub">{parkReason}</span>}
-      </button>
-
-      <div className="controls">
-        <button type="button" onClick={toggleMute} disabled={session === "PARKED" || session === "PARKING"}>
-          {muted ? "Unmute" : "Mute"}
-        </button>
-        <button type="button" onClick={park} disabled={session === "PARKED" || session === "PARKING"}>
-          {session === "PARKING" ? "Parking…" : "Park"}
-        </button>
-        <button
-          type="button"
-          className={pushStatus === "subscribed" ? "alerts-on" : ""}
-          onClick={() => void togglePush()}
-          disabled={pushBusy || pushStatus === "checking" || pushStatus === "unavailable" || pushStatus === "disabled" || pushStatus === "denied"}
-          aria-pressed={pushStatus === "subscribed"}
-          title={pushStatus === "denied" ? "Enable notifications in browser settings" : "Receive privacy-safe alerts while voice is parked"}
-        >
-          {pushBusy ? "Alerts…" : pushStatusLabel(pushStatus)}
-        </button>
-      </div>
-
-      <section className="ticker" aria-label="Conversation transcript" aria-live="polite">
-        {ticker.length === 0 && <div className="tick dim">transcript will appear here</div>}
-        {ticker.map((line) => (
-          <div key={line.id} className={`tick ${line.who}`}>
-            <span className="who">{line.who === "you" ? "YOU" : "DESK"}</span> {line.text}
+        <section className={`voice ${active && !muted ? "listening" : ""}`} aria-labelledby="voice-title">
+          <div className="eyebrow"><Icon name="wave" size={22} />Voice desk</div>
+          <h1 id="voice-title" aria-live="polite">{title}</h1>
+          <div className="controls">
+            {session === "PARKED" ? (
+              <button type="button" className="primary" onClick={() => void connect()} disabled={connecting || !linkUp}
+                title={!linkUp ? "Waiting for the control link" : undefined}>
+                <Icon name={muted ? "mute" : "mic"} />{connecting ? "Connecting…" : muted ? "Resume muted" : "Resume voice"}
+              </button>
+            ) : (
+              <>
+                <button type="button" className="primary" onClick={toggleMute} disabled={!active} aria-pressed={muted}>
+                  <Icon name={muted ? "mic" : "mute"} />{muted ? "Unmute" : "Mute"}
+                </button>
+                <button type="button" className="park" onClick={park} disabled={!active || !linkUp}>
+                  <Icon name="pause" />{active ? "Park" : "Parking…"}
+                </button>
+              </>
+            )}
           </div>
-        ))}
-      </section>
+          {session === "PARKED" && parkReason && parkReason !== "explicit" &&
+            <span className="reason">Parked · {parkReason.replaceAll("_", " ")}</span>}
+          <span className="disclosure">AI-generated voice</span>
+        </section>
 
-      <section className="board" aria-labelledby="board-title">
-        <h2 id="board-title">Board</h2>
-        {jobList.length === 0 && <div className="dim">No jobs yet. Say what you need.</div>}
-        {jobList.map((j) => (
-          <article key={j.id} className={`job ${j.status}`}>
-            <div className="job-head">
-              <span className="job-name">{j.display_name}</span>
-              <span className="job-status" role="status" aria-live="polite" aria-atomic="true">
-                {j.status.replace("_", " ")}
-              </span>
-            </div>
-            {j.status === "needs_input" && j.question && <p className="job-q">{j.question}</p>}
-            {j.status === "needs_approval" && j.approvals?.[0] && (
-              <div className="job-approval" role="alert">
-                <strong>Approval requested</strong>
-                {j.approvals[0].description && <p>{j.approvals[0].description}</p>}
-                {j.approvals[0].command && <code>{j.approvals[0].command}</code>}
-                {j.approvals[0].pattern_keys?.length ? <p className="dim">Scope: {j.approvals[0].pattern_keys.join(", ")}</p> : null}
-                <p className="dim">Reply by voice: allow or deny once, ask for a safer alternative, or choose job/always scope. You can ask questions first.</p>
-              </div>
-            )}
-            {j.status === "parked_approval" && j.approvals?.[0] && (
-              <div className="job-approval" role="status">
-                <strong>Approval parked unresolved</strong>
-                {j.approvals[0].description && <p>{j.approvals[0].description}</p>}
-                {j.approvals[0].command && <code>{j.approvals[0].command}</code>}
-                {j.approvals[0].pattern_keys?.length ? <p className="dim">Scope: {j.approvals[0].pattern_keys.join(", ")}</p> : null}
-                <p className="dim">No decision was made. The old run released its resources. Ask the desk to resume this job; any authority still needed must be requested again.</p>
-              </div>
-            )}
-            {j.status === "failed" && j.approvals?.[0]?.state === "indeterminate" && (
-              <div className="job-approval indeterminate" role="alert">
-                <strong>Approval outcome indeterminate</strong>
-                <p>The approval was not confirmed by Hermes. Thornhill did not infer allow or deny, and will not retry the decision.</p>
-                <p>Resume this job to verify current state and request fresh authority if the action is still needed.</p>
-              </div>
-            )}
-            {j.status === "running" && j.progress && (
-              <p className="job-progress">{j.progress.state === "running" ? "Working: " : "Last: "}{j.progress.label || j.progress.tool}</p>
-            )}
-            {j.status === "done" && j.result_digest && <p className="job-r">{j.result_digest}</p>}
-            {j.status === "failed" && j.error && <p className="job-e" role="alert">{j.error}</p>}
-          </article>
-        ))}
-      </section>
+        {notice && <div className="notice" role="alert">
+          <span>{notice}</span>
+          <button type="button" className="icon" aria-label="Dismiss notice" onClick={() => setNotice("")}><Icon name="close" /></button>
+        </div>}
 
-      {notice && <div className="notice" role="alert">{notice}</div>}
-
-      <Diagnostics linkUp={linkUp} />
-
-      <div className="textbar">
-        <input
-          value={text}
-          onChange={(e) => setText(e.target.value)}
-          onKeyDown={(e) => e.key === "Enter" && sendText()}
-          placeholder="Type when voice is not an option"
-          aria-label="Text message to the desk"
-        />
-        <button type="button" onClick={sendText}>Send</button>
-      </div>
+        <div className="workspace">
+          <Transcript lines={ticker} online={linkUp} active={active} onSend={sendText} />
+          <JobBoard jobs={jobs} />
+        </div>
       </main>
 
-      <footer className="legal">
-        <a href="https://github.com/qiviut/thornhill" target="_blank" rel="noreferrer">
-          Source
-        </a>
+      <footer>
         <span>© 2026 Thornhill contributors · AGPL-3.0-only · no warranty</span>
+        <a href="https://github.com/qiviut/thornhill" target="_blank" rel="noreferrer">
+          <Icon name="code" size={16}/> Source <Icon name="arrow" size={13}/>
+        </a>
       </footer>
 
       {/* biome-ignore lint/a11y/useMediaCaption: live WebRTC speech has no static caption track. */}
@@ -520,9 +451,9 @@ export default function App() {
 }
 
 function clip(arr: TranscriptLine[], line: Omit<TranscriptLine, "id">): TranscriptLine[] {
-  return [...arr.slice(-7), { ...line, id: crypto.randomUUID() }];
+  return [...arr.slice(-99), { ...line, id: crypto.randomUUID() }];
 }
 
 function assertNever(value: never): never {
-	throw new Error(`unhandled control event: ${JSON.stringify(value)}`);
+  throw new Error(`unhandled control event: ${JSON.stringify(value)}`);
 }

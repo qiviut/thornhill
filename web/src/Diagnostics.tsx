@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { Icon } from "./Icon";
 import { testSound } from "./earcons";
 
 interface DiagnosticsProps {
@@ -6,6 +7,7 @@ interface DiagnosticsProps {
 }
 
 export function Diagnostics({ linkUp }: DiagnosticsProps) {
+  const dialog = useRef<HTMLDialogElement>(null);
   const [online, setOnline] = useState(navigator.onLine);
   const [toneResult, setToneResult] = useState("");
   const [speechResult, setSpeechResult] = useState("");
@@ -54,17 +56,25 @@ export function Diagnostics({ linkUp }: DiagnosticsProps) {
   };
 
   return (
-    <details className="diagnostics">
-      <summary>Diagnostics</summary>
-      <p>Test your browser's sound output without starting a voice session.</p>
-      <div className="diagnostic-buttons">
-        <button type="button" onClick={() => void playTone()}>Test sound</button>
-        <button type="button" onClick={() => void playSpeech()}>Test speech</button>
-      </div>
-      <p role="status" aria-live="polite">{toneResult}</p>
-      <p role="status" aria-live="polite">{speechResult}</p>
-      <p>Browser network: {online ? "online" : "offline"} · Control link: {linkUp ? "connected" : "disconnected"}</p>
-      <p className="dim">These indicators do not test the live voice connection or prove sound was audible. If playback starts but you hear nothing, check the browser tab's mute setting and output device.</p>
-    </details>
+    <>
+      <button type="button" className="secondary diagnostics-trigger" aria-label="Diagnostics" title="Diagnostics" onClick={() => dialog.current?.showModal()}>
+        <Icon name="sliders" size={18}/><span>Diagnostics</span>
+      </button>
+      <dialog ref={dialog} className="diagnostics" aria-labelledby="diagnostics-title">
+        <div className="panel-header">
+          <h2 id="diagnostics-title"><Icon name="sliders" />Diagnostics</h2>
+          <button type="button" className="icon" aria-label="Close diagnostics" onClick={() => dialog.current?.close()}><Icon name="close"/></button>
+        </div>
+        <p>Test your browser's sound output without starting a voice session.</p>
+        <div className="diagnostic-buttons">
+          <button type="button" className="secondary" onClick={() => void playTone()}>Test sound</button>
+          <button type="button" className="secondary" onClick={() => void playSpeech()}>Test speech</button>
+        </div>
+        <p role="status" aria-live="polite">{toneResult}</p>
+        <p role="status" aria-live="polite">{speechResult}</p>
+        <p>Browser network: {online ? "online" : "offline"} · Control link: {linkUp ? "connected" : "disconnected"}</p>
+        <p className="dim">These indicators do not test the live voice connection or prove sound was audible. If playback starts but you hear nothing, check the browser tab's mute setting and output device.</p>
+      </dialog>
+    </>
   );
 }

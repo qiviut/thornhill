@@ -41,6 +41,9 @@ export class ControlLink {
   private ws: WebSocket | null = null;
   private readonly cb: LinkCallbacks;
   private readonly runtime: ControlLinkRuntime;
+  // Mirror the gateway's replay window across reconnects. A process restart
+  // reuses sequence numbers, so include the original timestamp as well.
+  private readonly recent = new Set<string>();
   private lastBeat = 0;
   private up = false;
   private backoff = 1000;
@@ -101,7 +104,15 @@ export class ControlLink {
         return;
       }
       this.lastBeat = this.runtime.now();
-      if (msg.type === "event") this.cb.onEvent(msg.event);
+      if (msg.type !== "event") return;
+      const key = `${msg.event.seq}:${msg.event.ts}`;
+      if (this.recent.has(key)) return;
+      this.recent.add(key);
+      if (this.recent.size > 256) {
+        const oldest = this.recent.values().next();
+        if (!oldest.done) this.recent.delete(oldest.value);
+      }
+      this.cb.onEvent(msg.event);
     };
     ws.onclose = () => {
       if (this.ws !== ws) return;
@@ -145,8 +156,12 @@ export class ControlLink {
 
   send(obj: Record<string, unknown>): boolean {
     if (this.ws?.readyState !== 1) return false;
-    this.ws.send(JSON.stringify(obj));
-    return true;
+    try {
+      this.ws.send(JSON.stringify(obj));
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   sendState(muted: boolean, hidden: boolean): boolean {
@@ -154,7 +169,11 @@ export class ControlLink {
   }
 
   sendText(text: string): boolean {
-    return this.send({ type: "text", text });
+    // Stay within the gateway's 32 KiB WebSocket frame limit even after
+    // JSON escaping and UTF-8 encoding.
+    const msg = { type: "text", text };
+    if (new TextEncoder().encode(JSON.stringify(msg)).length > 32 * 1024) return false;
+    return this.send(msg);
   }
 
   sendPark(): boolean {

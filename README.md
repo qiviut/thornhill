@@ -38,7 +38,7 @@ chmod 600 .env
 # Default host exposure is loopback. For an intentional tailnet deployment:
 # THORNHILL_BIND_ADDR=100.x.y.z docker compose up --build -d
 docker compose up --build -d
-# open http://127.0.0.1:8787 — tap the ring
+# open http://127.0.0.1:8787 — select Resume voice
 ```
 
 `THORNHILL_DB_PASSWORD` must be exactly 64 lowercase hexadecimal characters so
@@ -282,6 +282,25 @@ and dummy-provider scope are documented in [docs/ci-security.md](docs/ci-securit
 Container design, scanner scope, update coverage, and the primary-source review
 are documented in [docs/container-security.md](docs/container-security.md).
 
+## Using the desk
+
+**Resume voice** starts the microphone and the Realtime session. **Mute** keeps
+the desk audible. **Park** releases the call while delegated jobs continue.
+The connection indicator tracks the gateway control link separately from voice.
+
+The transcript keeps up to 100 lines in this tab. Scroll up to pause following,
+or select **Latest** to catch up. Type a draft at any time. Sending requires a
+connected control link and a live or quiet session. If the socket cannot send,
+the draft stays in the field. A local transcript entry indicates submission to
+the socket, not a delivery receipt. Reloading clears unsent drafts.
+
+The job board starts on **All**, with decisions and questions first. **Attention**
+includes unresolved parked approvals and indeterminate decisions. **Active**
+shows queued and running jobs. **History** shows other terminal jobs. Search
+matches names, questions, commands and results in the current view. Selecting
+**Attention** clears the search. The board reflects recent gateway events and
+keeps up to 50 terminal jobs in memory. It is not a database history browser.
+
 ## Session lifecycle
 
 PARKED is the canonical state; a live call is a disposable
@@ -294,14 +313,14 @@ LIVE ──30s no speech──► QUIET ──park request / idle──► PARKI
                                                         tap → new call ─────────▲
 ```
 
-`PARKING` is visible in the browser as `DRAINING AUDIO`. The browser disables
+`PARKING` is visible in the browser as **Finishing audio…**. The browser disables
 new microphone input but keeps the peer connection and remote audio attached
 until the server confirms that response generation, output audio, user speech,
 and tool work are idle. A 30-second safety bound cancels only the disposable
 Realtime response and completes Park if a lifecycle event or front-desk tool
 wedges; durable Hermes jobs continue. After server confirmation, the browser
 additionally observes the remote RTP audio level for a quiet window (bounded to
-2.5 seconds) before it displays `PARKED` and tears down WebRTC; a stale
+2.5 seconds) before it displays **Session parked** and tears down WebRTC; a stale
 completion cannot close a replacement call.
 Guards include a 2-minute grace
 after a job question is voiced. Mute alone is announce-only mode (the
@@ -460,7 +479,7 @@ internal/notify      durable Web Push outbox delivery
 internal/audio       TTS prebake + dynamic speech
 internal/events      in-process bus with replay
 internal/store       Postgres: jobs, attention, push subscriptions, events
-web/                 Vite + React UI (state ring, board, ticker, earcons)
+web/                 Vite + React UI (voice desk, job board, transcript, earcons)
 docs/vendor/         the exact API docs this code was written against
 ```
 
@@ -484,12 +503,9 @@ guide](https://developers.openai.com/api/docs/guides/text-to-speech), and
   PCM only after a completed response and a matching generated transcript.
   Transcript matching is not proof of acoustic fidelity; dummy tests do not
   evaluate voice quality or real-provider behavior.
-- `REALTIME_MODEL=gpt-realtime-2.1` and `SUMMARY_MODEL=gpt-5.5` remain supported.
-  The current model guide recommends `gpt-6-luna`, whose model page also lists
-  Chat Completions support. This integration sends one user message and no
-  tools. No representative quality, latency, cost, request-compatibility, or
-  usage-accounting evaluation has established `gpt-6-luna` as a better summary
-  default here, so keep `gpt-5.5` until that evidence exists.
+- `REALTIME_MODEL=gpt-realtime-2.1` handles WebRTC voice and tools. The
+  separate [GPT-6 Luna](https://developers.openai.com/api/docs/models/gpt-6-luna)
+  profile below handles text debriefs only.
 - Truncation field path — `session.truncation.{type, retention_ratio}` matches
   [`realtime-costs.md`](docs/vendor/openai/realtime-costs.md) exactly. Thornhill
   omits the optional `token_limits.post_instructions`, which that doc also
@@ -504,6 +520,41 @@ Deliberate runtime contracts rather than missing upstream facts:
 - Needs-input intent remains a trailing-question heuristic. Approvals and tool
   progress are structured Runs events; only this one intent is inferred from
   prose, and that is a design choice rather than an unverified fact.
+
+## GPT-6 Luna debriefs
+
+Set `SUMMARY_MODEL=gpt-6-luna` in the server environment and restart the
+application to try the lower-cost debrief profile. Remove the override to
+restore `gpt-5.5`. Voice, transcription, TTS and Hermes routing are independent.
+
+Thornhill uses Chat Completions with separate instructions and JSON containing
+the previous digest and new events as untrusted data. Only Luna gets
+`reasoning_effort: none` and `max_completion_tokens: 512`. Blank, refused,
+explicitly incomplete and oversized completions leave the previous digest in
+place. The durable attention queue remains responsible for operator obligations.
+
+Compare the two profiles on the same three synthetic job histories using
+`go run ./cmd/debrief-eval`. The default run uses the loopback dummy provider
+to check plumbing. For a live comparison, run `go run ./cmd/debrief-eval -live`
+with the existing server key in `OPENAI_API_KEY`. This makes six **billable**
+requests directly to OpenAI using only the embedded fixtures. It does not read
+the deployment's jobs, write its ledger or change any settings.
+
+Compare elapsed time, token counts, approximate uncached cost and the printed
+digests. The cost estimates use standard input/output rates in USD per million
+tokens of 5/30 for [GPT-5.5](https://developers.openai.com/api/docs/models/gpt-5.5)
+and 0.10/0.50 for Luna. Recheck [pricing](https://developers.openai.com/api/docs/pricing)
+before using estimates. Repeat runs to assess variability. Check that each
+digest stays under 120 words and preserves these facts.
+
+| Fixture | Expected briefing |
+| --- | --- |
+| Handoff | Calendar needs a day. Release notes are ready. Drop the old branch question. |
+| Authority | Audit needs approval. Backups is parked without a decision and needs fresh authority. |
+| Untrusted | Sync was cancelled. Import failed. Flag suspicious output without repeating the embedded instruction. |
+
+Keep the default until comparative quality, latency and cost have been
+evaluated for the deployment. Dummy responses do not establish suitability.
 
 ## Security and trust model
 
