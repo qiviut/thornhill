@@ -273,7 +273,7 @@ disabled audit row.
   external resources; failed-job resume relies on durable history, artifacts,
   progress evidence, and verification before repeat.
 - The July 2026 investigation used Realtime. The current desk uses
-  [GPT-Live 1.1](https://developers.openai.com/api/docs/guides/live)
+  [GPT-Live 1.2](https://developers.openai.com/api/docs/guides/live)
   with WebRTC and an authenticated sideband. See the [current configuration](../../README.md#models-and-providers).
 - UI component expiry is platform behavior, not consent expiry; operators may
   need to use a text command after a button is disabled.

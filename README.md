@@ -5,14 +5,14 @@ Thornhill is a self-hosted voice desk for one operator and a fleet of
 voice or text, answer follow-up questions, and step away while it runs.
 Reopen the desk on your phone or desktop to review what happened.
 
-[GPT-Live 1.1](https://developers.openai.com/api/docs/models/gpt-live-1.1)
+[GPT-Live 1.2](https://developers.openai.com/api/docs/models/gpt-live-1.2)
 handles the conversation. You can speak while it talks. It delegates reasoning
 and tool requests to [GPT-6.3 Astra](https://developers.openai.com/api/docs/models/gpt-6.3-astra).
 Thornhill checks requests, dispatches jobs, and records decisions in PostgreSQL.
 Hermes runs the jobs with its own tools, model configuration and permissions.
 
 ```text
-Browser  ◄──── WebRTC audio ────► GPT-Live 1.1 ◄────► Astra (Responses)
+Browser  ◄──── WebRTC audio ────► GPT-Live 1.2 ◄────► Astra (Responses)
    │                                   │
    │ /offer + /ws                      │ Live sideband WebSocket
    ▼                                   ▼
@@ -87,7 +87,10 @@ above before running Tailscale Serve.
 
 Keep the existing `.env`, database password and volumes. Review
 [the current model settings](#models-and-providers) and any custom provider
-URLs. A provider must support GPT-Live sessions, Responses delegation and
+URLs. If `.env` pins `LIVE_MODEL`, remove that override to use the new default
+or set `LIVE_MODEL=gpt-live-1.2` before rebuilding.
+
+A provider must support GPT-Live sessions, Responses delegation and
 the sideband connection. A provider with only the older Realtime call
 endpoint cannot run this desk.
 
@@ -205,7 +208,7 @@ notification leaves the briefing unread and all approval decisions pending.
 
 | Setting | Default | Role |
 | --- | --- | --- |
-| `LIVE_MODEL` | `gpt-live-1.1` | Full-duplex WebRTC conversation and transcripts |
+| `LIVE_MODEL` | `gpt-live-1.2` | Full-duplex WebRTC conversation and transcripts |
 | `LIVE_VOICE` | `marin` | Spoken voice for the session |
 | `REASONING_MODEL` | `gpt-6.3-astra` | Live Responses delegation and rolling debriefs |
 | `HERMES_MODEL` | `default` | Passed through to Hermes, which selects its worker model |
@@ -260,8 +263,8 @@ for your account and country.
 does not authorize GPT-Live audio sessions. Codex usage through an API key is
 excluded from this benefit.
 
-[GPT-Live pricing](https://developers.openai.com/api/docs/pricing#live-session-duration)
-is USD 0.05 per active minute (USD 3 per hour), billed per second. Muting the
+[GPT-Live audio](https://developers.openai.com/api/docs/pricing#live-session-duration)
+costs USD 0.05 per active minute (USD 3 per hour), billed per second. Muting the
 mic or entering Thornhill's quiet state keeps the session active. OpenAI
 [bills 15 seconds at setup](https://developers.openai.com/api/docs/guides/voice-latency-cost?api=live#webrtc-initialization-charges)
 and applies that amount toward the call's duration. The provider's

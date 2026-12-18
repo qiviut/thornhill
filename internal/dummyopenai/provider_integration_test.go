@@ -134,7 +134,7 @@ func TestProviderProcessConformance(t *testing.T) {
 func testLiveSession(t *testing.T, ctx context.Context, client *http.Client, ep dummyopenai.Endpoint, token string) {
 	t.Helper()
 	payload := `{
-		"session":{"model":"gpt-live-1.1","delegation":{"type":"responses","responses":{"model":"gpt-6.3-astra"}}},
+		"session":{"model":"gpt-live-1.2","delegation":{"type":"responses","responses":{"model":"gpt-6.3-astra"}}},
 		"transport":{"type":"webrtc","sdp":"v=0\r\ns=random-` + randomHex(t, 12) + `\r\n"}
 	}`
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, ep.BaseURL+"/v1/live/sessions", strings.NewReader(payload))

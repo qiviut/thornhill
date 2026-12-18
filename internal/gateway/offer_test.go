@@ -42,7 +42,7 @@ func newTestGateway(t *testing.T, upstream string, usd float64, launched *string
 	t.Helper()
 	g := &Gateway{
 		Cfg: &config.Config{
-			OpenAIKey: "sk-test", LiveModel: "gpt-live-1.1", ReasoningModel: "gpt-6.3-astra", Voice: "marin",
+			OpenAIKey: "sk-test", LiveModel: "gpt-live-1.2", ReasoningModel: "gpt-6.3-astra", Voice: "marin",
 			SafetyID: "thornhill-admin", DailyBudgetUSD: 25,
 			PrebakeDir: t.TempDir(), StaticDir: t.TempDir(),
 		},
@@ -110,7 +110,7 @@ func TestOfferRelayContract(t *testing.T) {
 			t.Errorf("invalid WebRTC transport: %+v", payload.Transport)
 		}
 		cfg := payload.Session
-		if cfg.Model != "gpt-live-1.1" || cfg.Instructions == "" || cfg.Audio.Output.Voice != "marin" ||
+		if cfg.Model != "gpt-live-1.2" || cfg.Instructions == "" || cfg.Audio.Output.Voice != "marin" ||
 			cfg.Audio.Format != nil || cfg.Store == nil || *cfg.Store {
 			t.Error("invalid Live startup configuration")
 		}

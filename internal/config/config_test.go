@@ -72,7 +72,7 @@ func TestVoiceDeskDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.LiveModel != "gpt-live-1.1" || cfg.Voice != "marin" || cfg.ReasoningModel != "gpt-6.3-astra" {
+	if cfg.LiveModel != "gpt-live-1.2" || cfg.Voice != "marin" || cfg.ReasoningModel != "gpt-6.3-astra" {
 		t.Fatalf("unexpected desk defaults %q %q %q", cfg.LiveModel, cfg.Voice, cfg.ReasoningModel)
 	}
 	if cfg.OpenAILiveWSURL != "wss://api.openai.com/v1/live/sessions" {
