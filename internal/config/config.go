@@ -25,7 +25,7 @@ type Config struct {
 	// --- openai ---
 	OpenAIBaseURL       string // OPENAI_BASE_URL, default https://api.openai.com
 	OpenAILiveWSURL     string // OPENAI_LIVE_WS_URL, the sideband base before /{session_id}/attach
-	LiveModel           string // LIVE_MODEL, default gpt-live-1.1
+	LiveModel           string // LIVE_MODEL, default gpt-live-1.2
 	Voice               string // LIVE_VOICE, default marin
 	ReasoningModel      string // REASONING_MODEL, shared by Live delegation and debriefs
 	OpenAIRealtimeWSURL string // OPENAI_REALTIME_WS_URL, for cached audio synthesis only
@@ -243,7 +243,7 @@ func Load() (*Config, error) {
 		DatabaseURL:         os.Getenv("DATABASE_URL"),
 		OpenAIBaseURL:       strings.TrimRight(getenv("OPENAI_BASE_URL", "https://api.openai.com"), "/"),
 		OpenAILiveWSURL:     strings.TrimSpace(os.Getenv("OPENAI_LIVE_WS_URL")),
-		LiveModel:           getenv("LIVE_MODEL", "gpt-live-1.1"),
+		LiveModel:           getenv("LIVE_MODEL", "gpt-live-1.2"),
 		Voice:               getenv("LIVE_VOICE", "marin"),
 		ReasoningModel:      getenv("REASONING_MODEL", "gpt-6.3-astra"),
 		OpenAIRealtimeWSURL: strings.TrimSpace(os.Getenv("OPENAI_REALTIME_WS_URL")),
